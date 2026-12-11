@@ -51,7 +51,9 @@ export function parseDuration(range: string): number {
 
   throw new TimeArgumentError(
     `Invalid time range format: "${range}". ` +
-      `Use formats like "5m", "1h", "7d", or "last 30 minutes".`
+      `Use formats like "5m", "1h", "7d", or "last 30 minutes". ` +
+      `timeRange is a length only; for a past window pass stime/etime ` +
+      `(e.g. stime="2026-05-14T09:00:00+09:00", etime="2026-05-14T10:00:00+09:00").`
   );
 }
 

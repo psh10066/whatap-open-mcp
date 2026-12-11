@@ -72,6 +72,7 @@ describe('parseDuration', () => {
 
   it('rejects unknown formats', () => {
     expect(() => parseDuration('1 month')).toThrow('Invalid time range format');
+    expect(() => parseDuration('2026-12-11 06:00 ~ 06:20 KST')).toThrow(/pass stime\/etime/);
   });
 });
 

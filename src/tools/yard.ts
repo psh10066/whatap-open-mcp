@@ -1000,7 +1000,7 @@ export function registerYardTools(
       '- PromQL: whatap_query_data(projectCode=X, query="rate(node_cpu[5m])")\n' +
       '- Saved: whatap_query_data(projectCode=X, savedQuery="CPU by Pod")\n\n' +
       "COMMON PATHS (use directly — no need to call data_availability or describe_query first):\n" +
-      "- Server: cpu/mem/disk/net → v2/sys/server_base, v2/sys/server_disk, v2/sys/server_network\n" +
+      "- Server: cpu/mem → v2/sys/server_base, disk % per mount → mxql/v2/sys/server_disk_usedPercent, net → mxql/v2/sys/server_network_io\n" +
       "- APM: tps/response/error → v2/app/tps_pcode, v2/app/resp_time_pcode, v2/app/tx_error_pcode\n" +
       "- APM per agent: → v2/app/tps_oid, v2/app/resp_time_oid, v2/app/act_tx/act_tx_oid\n" +
       "- K8s: pods/nodes/events → v2/container/kube_pod, v2/container/kube_node, v2/container/kube_event\n" +

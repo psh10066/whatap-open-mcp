@@ -77,8 +77,9 @@ export function registerProjectTools(
   server.tool(
     "whatap_list_agents",
     "List servers, app instances, or DB instances in a project. " +
-      "Returns agent name (oname), status (active/inactive), IP, and OID. " +
-      "Only call this when the user asks about agents/instances, or when you need an OID to filter query results. " +
+      "Returns agent name (oname), status (active/inactive), and IP. The agents API does not return OIDs: " +
+      "for a server OID, query v2/sys/server_base and read its _id_ column. " +
+      "Only call this when the user asks about agents/instances. " +
       "Do NOT call as a prerequisite before data queries — it is not needed.",
     { projectCode: z.number().describe(PARAM_PROJECT_CODE) },
     async ({ projectCode }) => {

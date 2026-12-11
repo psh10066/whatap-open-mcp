@@ -16602,7 +16602,7 @@ function buildServerErrorResponse(opts) {
 }
 
 // src/version.ts
-var VERSION = "1.5.4";
+var VERSION = "1.5.3-psh10066-1";
 
 // src/tools/project.ts
 function registerProjectTools(server, client) {
@@ -16661,7 +16661,7 @@ ${text}`;
   );
   server.tool(
     "whatap_list_agents",
-    "List servers, app instances, or DB instances in a project. Returns agent name (oname), status (active/inactive), IP, and OID. Only call this when the user asks about agents/instances, or when you need an OID to filter query results. Do NOT call as a prerequisite before data queries \u2014 it is not needed.",
+    "List servers, app instances, or DB instances in a project. Returns agent name (oname), status (active/inactive), and IP. The agents API does not return OIDs: for a server OID, query v2/sys/server_base and read its _id_ column. Only call this when the user asks about agents/instances. Do NOT call as a prerequisite before data queries \u2014 it is not needed.",
     { projectCode: z.number().describe(PARAM_PROJECT_CODE) },
     async ({ projectCode }) => {
       try {
@@ -16908,7 +16908,7 @@ function parseDuration(range) {
     return amount * UNIT_MS[unitKey];
   }
   throw new TimeArgumentError(
-    `Invalid time range format: "${range}". Use formats like "5m", "1h", "7d", or "last 30 minutes".`
+    `Invalid time range format: "${range}". Use formats like "5m", "1h", "7d", or "last 30 minutes". timeRange is a length only; for a past window pass stime/etime (e.g. stime="2026-05-14T09:00:00+09:00", etime="2026-05-14T10:00:00+09:00").`
   );
 }
 function parseTimeRange(range) {
@@ -47920,7 +47920,7 @@ Verify the metric exists: \`whatap_data_availability(projectCode=${projectCode})
   );
   server.tool(
     "whatap_query_data",
-    'Execute a data query. Call this directly when you know the projectCode \u2014 no prerequisite tools needed.\n\nTHREE MODES:\n- MXQL: whatap_query_data(projectCode=X, path="v2/sys/server_base")\n- PromQL: whatap_query_data(projectCode=X, query="rate(node_cpu[5m])")\n- Saved: whatap_query_data(projectCode=X, savedQuery="CPU by Pod")\n\nCOMMON PATHS (use directly \u2014 no need to call data_availability or describe_query first):\n- Server: cpu/mem/disk/net \u2192 v2/sys/server_base, v2/sys/server_disk, v2/sys/server_network\n- APM: tps/response/error \u2192 v2/app/tps_pcode, v2/app/resp_time_pcode, v2/app/tx_error_pcode\n- APM per agent: \u2192 v2/app/tps_oid, v2/app/resp_time_oid, v2/app/act_tx/act_tx_oid\n- K8s: pods/nodes/events \u2192 v2/container/kube_pod, v2/container/kube_node, v2/container/kube_event\n- Container: \u2192 v2/container/container_stat\n- DB active sessions: \u2192 v2/db/instance_active_session\n- DB SQL stats: \u2192 db_oracle_dma_sqlstat_top_elapse, db_postgresql_sqlstat_top_elapse, db_mysql_sqlstat_top_elapse\n\nIf the path returns no data, THEN call data_availability(projectCode=X) to find the right path.\n\nPass params for MXQL queries that accept $-prefixed variables. Use the variable name as the key: params={"$oid": "12345", "$field": "gc_time"} (a bare "oid" is accepted too). Call whatap_describe_query(path) first \u2014 a query whose SELECT contains $field returns no metric column until you supply it.',
+    'Execute a data query. Call this directly when you know the projectCode \u2014 no prerequisite tools needed.\n\nTHREE MODES:\n- MXQL: whatap_query_data(projectCode=X, path="v2/sys/server_base")\n- PromQL: whatap_query_data(projectCode=X, query="rate(node_cpu[5m])")\n- Saved: whatap_query_data(projectCode=X, savedQuery="CPU by Pod")\n\nCOMMON PATHS (use directly \u2014 no need to call data_availability or describe_query first):\n- Server: cpu/mem \u2192 v2/sys/server_base, disk % per mount \u2192 mxql/v2/sys/server_disk_usedPercent, net \u2192 mxql/v2/sys/server_network_io\n- APM: tps/response/error \u2192 v2/app/tps_pcode, v2/app/resp_time_pcode, v2/app/tx_error_pcode\n- APM per agent: \u2192 v2/app/tps_oid, v2/app/resp_time_oid, v2/app/act_tx/act_tx_oid\n- K8s: pods/nodes/events \u2192 v2/container/kube_pod, v2/container/kube_node, v2/container/kube_event\n- Container: \u2192 v2/container/container_stat\n- DB active sessions: \u2192 v2/db/instance_active_session\n- DB SQL stats: \u2192 db_oracle_dma_sqlstat_top_elapse, db_postgresql_sqlstat_top_elapse, db_mysql_sqlstat_top_elapse\n\nIf the path returns no data, THEN call data_availability(projectCode=X) to find the right path.\n\nPass params for MXQL queries that accept $-prefixed variables. Use the variable name as the key: params={"$oid": "12345", "$field": "gc_time"} (a bare "oid" is accepted too). Call whatap_describe_query(path) first \u2014 a query whose SELECT contains $field returns no metric column until you supply it.',
     {
       projectCode: z.number().describe(PARAM_PROJECT_CODE),
       path: z.string().optional().describe(PARAM_MXQL_PATH),

@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.5.4] - 2026-10-11
+## [1.5.3-psh10066-1] - 2026-12-11
+
+Fork release on top of 1.5.3: whatap/whatap-open-mcp PR #23 (the entries below,
+written for its proposed 1.5.4) plus the fixes in this section.
+
+### Fixed (fork)
+- `whatap_query_data` COMMON PATHS listed `v2/sys/server_disk` and `v2/sys/server_network`,
+  which return "MXQL path not found". They now point at `mxql/v2/sys/server_disk_usedPercent`
+  and `mxql/v2/sys/server_network_io`.
+- `whatap_list_agents` claimed to return OIDs; the agents API returns only `oname`,
+  `active` and `host_ip`. The description now says so and where to read a server OID.
+- An absolute time typed into `timeRange` now gets an error that points to `stime`/`etime`.
+
 
 ### Added
 
