@@ -150,10 +150,18 @@ describe('whatap_query_data — state A: executed, no error, no rows', () => {
     expect(b).toContain('1 returned, 0 after metadata filtering');
   });
 
+  it('runs a bare path that the catalog has under mxql/ as that catalog text', async () => {
+    const { calls, callback } = setupTool([]);
+    await callback(args({ path: 'v2/sys/server_disk_usedPercent' }));
+    expect(calls[0].endpoint).toBe('text');
+    expect(calls[0].mql).toContain('CATEGORY {"server_disk":1h');
+  });
+
   it('marks the path endpoint as server-expanded instead of claiming the sent text ran', async () => {
     const { calls, callback } = setupTool([]);
-    // Unprefixed spelling misses the catalog and goes to the path endpoint.
-    const res = await callback(args({ path: 'v2/container/kube_pod_stat' }));
+    // A bare path whose catalog text still has yard markers goes to the path
+    // endpoint (only the server fills markers); the catalog text is shown for reference.
+    const res = await callback(args({ path: 'apm/stat/transaction_stat' }));
     expect(calls[0].endpoint).toBe('path');
     const text = res.content[0].text;
     expect(text).toContain('a path reference');

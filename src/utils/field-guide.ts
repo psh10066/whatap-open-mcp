@@ -110,7 +110,8 @@ export function buildFieldGuide(
 
     entries.push({
       name: field,
-      desc: fm.description ?? fm.summary_guide.slice(0, 60) + "…",
+      // summary_guide is analysis advice, not a description; a newline would break the table row
+      desc: fm.description ? fm.description.replace(/\s+/g, " ").trim() : "—",
       range,
     });
   }
@@ -172,7 +173,7 @@ export function buildThresholdAlerts(
 
     if (exceeds) {
       alerts.push(
-        `> **${field}**: max ${max.toFixed(1)} exceeds recommended ${fm.normal_operation.recommended}`
+        `> **${field}**: max ${Number.isInteger(max) ? max : max.toFixed(2)} exceeds recommended ${fm.normal_operation.recommended}`
       );
     }
   }

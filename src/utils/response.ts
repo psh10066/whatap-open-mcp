@@ -2,6 +2,8 @@
 // Central response utilities for errors, next-steps, and no-data cases.
 
 import { LocalArgumentError } from "./errors.js";
+import { DESCRIBE_QUERY_HINT } from "./descriptions.js";
+import { kstTime } from "./format.js";
 
 // ---------- Types ----------
 
@@ -159,31 +161,37 @@ export function classifyAndBuildError(
 
 const NEXT_STEPS: Record<string, string[]> = {
   whatap_list_projects: [
-    "**Next**: `whatap_data_availability(projectCode)` to see available data for a project.",
+    "**Next**: `whatap_query_data(projectCode, path)` with a COMMON PATH from its description, or `whatap_data_availability(projectCode)` to see what data a project has.",
   ],
   whatap_project_info: [
     "**Next**: `whatap_list_agents(projectCode)` to see active agents.",
   ],
   whatap_list_agents: [
-    "**Next**: `whatap_data_availability(projectCode)` to see available queries.",
+    "**Next**: `whatap_query_data(projectCode, path, params={\"$oid\": \"<oid>\"})` for one agent's metrics, " +
+      "or `params={\"$oname\": \"<name>\"}` on a query with an oname column (agents listed without an OID).",
   ],
   whatap_data_availability: [
-    "**Next**: `whatap_describe_query(path)` for details, or `whatap_query_data(projectCode, path)` to query directly.",
+    `**Next**: \`whatap_query_data(projectCode, path)\` to query directly (${DESCRIBE_QUERY_HINT}).`,
   ],
   whatap_describe_query: [
-    "**Next**: `whatap_query_data(projectCode, path)` to execute.",
+    "**Next**: `whatap_query_data(projectCode, path)` to execute (an OpenMetric: `query=\"<PromQL>\"`).",
   ],
   whatap_query_data: [
     "**Explore**: `whatap_data_availability(search=keyword)` to find related queries.",
   ],
   whatap_apm_anomaly: [
-    "**Next**: `whatap_query_data(projectCode, path=\"v2/app/tps_oid\")` to drill into agent data.",
+    "**Next**: `whatap_transaction_summary(projectCode)` or `whatap_error_summary(projectCode)` for the transactions and errors behind an anomaly, " +
+      "with the same window.",
   ],
   whatap_service_topology: [
     "**Next**: `whatap_apm_anomaly(projectCode)` to detect performance issues.",
   ],
   whatap_error_summary: [
     "**Next**: `whatap_apm_anomaly(projectCode)` to see which agents the errors line up with.",
+  ],
+  whatap_transaction_summary: [
+    "**Next**: `whatap_error_summary(projectCode)` for the errors in the same window, or `whatap_apm_anomaly(projectCode)` " +
+      "for which agents were slow.",
   ],
 };
 
@@ -252,12 +260,10 @@ function fenceMxql(src: string): string {
 function fmtWindow(stime: number, etime: number): string {
   const iso = (ms: number) =>
     new Date(ms).toISOString().replace("T", " ").slice(0, 19);
-  const kst = (ms: number) =>
-    new Date(ms + 9 * 3_600_000).toISOString().replace("T", " ").slice(0, 19);
   return (
     `${stime} → ${etime}\n` +
     `  UTC: ${iso(stime)} → ${iso(etime)}\n` +
-    `  KST: ${kst(stime)} → ${kst(etime)}`
+    `  KST: ${kstTime(stime)} → ${kstTime(etime)}`
   );
 }
 

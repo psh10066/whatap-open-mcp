@@ -1,10 +1,19 @@
 // src/utils/descriptions.ts
 // Shared Zod .describe() constants reused across all tool files.
 
+/**
+ * When whatap_describe_query is worth a call. One definition for the tool descriptions and every
+ * "Next" hint: they drifted apart when edited one at a time (2026-12-11).
+ */
+export const DESCRIBE_QUERY_CASES =
+  "a query whose SELECT takes $field (it returns no metric column until you supply one; describe_query shows " +
+  "the field names), or a filterable column COMMON PATHS does not show";
+/** The same, short, for "Next" hints. */
+export const DESCRIBE_QUERY_HINT = "describe_query only for a $field query or a filterable column COMMON PATHS does not show";
+
 export const PARAM_PROJECT_CODE =
   "Project code (pcode). " +
-  "Get this by calling whatap_list_projects first — " +
-  "it returns all accessible projects with their pcodes.";
+  "If you do not have it, whatap_list_projects returns every accessible project with its pcode.";
 
 export const PARAM_TIME_RANGE =
   'Time range to query. ' +
@@ -12,8 +21,7 @@ export const PARAM_TIME_RANGE =
   'Shorter ranges are faster. Start with "5m" for recent data.';
 
 export const PARAM_TIME_RANGE_OPTIONAL =
-  'Time range (default: "5m"). ' +
-  'Examples: "5m", "1h", "6h", "1d", "last 30 minutes". ' +
+  'Time range. Examples: "5m", "1h", "6h", "1d", "last 30 minutes". ' +
   "Ends now unless stime or etime is given. The window must be under 32 days.";
 
 const TIME_POINT_FORMAT =
@@ -36,10 +44,9 @@ export const PARAM_MXQL_PATH =
   "Discover paths with whatap_data_availability.";
 
 export const PARAM_SENSITIVITY =
-  "Anomaly detection sensitivity: " +
-  '"low" = only major issues (3σ threshold), ' +
-  '"medium" = balanced (2σ, default), ' +
-  '"high" = catch subtle issues (1.5σ).';
+  'Anomaly thresholds, low / medium (default) / high: latency spike when the 1-minute average reaches ' +
+  "4× / 3× / 2× the median and at least 2s / 1s / 0.5s; error rate over 10% / 5% / 2%; " +
+  "transactions active over 8s above 20 / 10 / 5; TPS drop when the latest sample is below mean − 3σ / 2σ / 1.5σ.";
 
 // ── MXQL Parameter Registry ─────────────────────────────────────
 // Maps $-prefixed MXQL parameters to descriptions and kind labels.
@@ -91,7 +98,7 @@ export const HEADER_UNIT_SUFFIX: Record<string, string> = {
 
 // ── English Description Overlay ──────────────────────────────────
 // Translates Korean .mql comment descriptions to English.
-// Used by describe_mxql and data_availability to serve English-speaking LLMs.
+// Used by describe_query and data_availability to serve English-speaking LLMs.
 
 export const ENGLISH_DESCRIPTIONS: Record<string, string> = {
   // --- app (legacy APM) ---
@@ -119,8 +126,8 @@ export const ENGLISH_DESCRIPTIONS: Record<string, string> = {
   "app/resp_time_oid": "Response time per agent",
   "app/resp_time_okind": "Response time per agent kind",
   "app/resp_time_pcode": "Response time project total",
-  "app/resp_time_pcode_daily": "TPS project total daily, 5m interval",
-  "app/resp_time_pcode_month": "TPS project total monthly, 5m interval",
+  "app/resp_time_pcode_daily": "Response time project total daily, 5m interval",
+  "app/resp_time_pcode_month": "Response time project total monthly, 1h interval",
   "app/speed": "Speed chart data (arrival_rate or tx_count fallback for java2.0_23 and below)",
   "app/stat_error_pcode": "Transaction error statistics",
   "app/stat_httpc_pcode": "External HTTP call statistics",
@@ -131,9 +138,9 @@ export const ENGLISH_DESCRIPTIONS: Record<string, string> = {
   "app/tps_okind": "TPS per agent kind, 5s interval",
   "app/tps_pcode": "TPS project total, 5s interval",
   "app/tps_pcode_daily": "TPS project total daily, 5m interval",
-  "app/tps_pcode_month": "TPS project total monthly, 5m interval",
+  "app/tps_pcode_month": "TPS project total monthly, 1h interval",
   "app/tps_topn": "Top-N TPS per agent kind, daily, 5m interval",
-  "app/visitor_pcode_month": "Concurrent users project total, daily/monthly, 5m interval",
+  "app/visitor_pcode_month": "Visitors project total, monthly, 1h interval",
 
   // --- cpm (container perf monitoring) ---
   "cpm/apiserver_get_request_count_per_min": "CPU millicore count per OID",
@@ -188,7 +195,7 @@ export const ENGLISH_DESCRIPTIONS: Record<string, string> = {
   "v2/app/resp_time_oid": "Response time per agent",
   "v2/app/resp_time_okind": "Response time per agent kind",
   "v2/app/resp_time_pcode": "Response time project total",
-  "v2/app/resp_time_pcode_daily": "TPS project total daily, 5m interval",
+  "v2/app/resp_time_pcode_daily": "Response time project total daily, 5m interval",
   "v2/app/speed": "TPS per context, 5s interval",
   "v2/app/tps_oid": "TPS per agent, 5s interval",
   "v2/app/tps_okind": "TPS per agent kind, 5s interval",
@@ -214,9 +221,9 @@ export const ENGLISH_DESCRIPTIONS: Record<string, string> = {
 
   // --- missed entries from audit ---
   "app/act_tx_ext_oid": "Active TX count per agent by tier, including INACTIVE agents, last 15s",
-  "app/visitor_okind_month": "Concurrent users per agent kind, daily/monthly, 5m interval",
+  "app/visitor_okind_month": "Visitors per agent kind, monthly, 1h interval",
   "cpm/container_app_cpu_quota_oid": "CPU millicore count per OID",
-  "flexboard/tps_monthly": "TPS project total monthly, 5m interval",
+  "flexboard/tps_monthly": "TPS project total monthly, 1h interval",
   "ha/cluster_info": "Cluster info (returns all columns)",
   "redis/config": "Redis config parameters (use config, not settings)",
   "sys/agent_count": "Agent count summary",

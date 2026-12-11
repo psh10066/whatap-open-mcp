@@ -2,6 +2,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { registerYardTools } from '../src/tools/yard.ts';
 import { registerMeshTools } from '../src/tools/mesh.ts';
 import { registerPromqlTools, getPromqlQueryStore } from '../src/tools/promql.ts';
+import { registerErrorTools } from '../src/tools/errors.ts';
+import { registerTransactionTools } from '../src/tools/transactions.ts';
 import { McpServer } from '../src/mcp/server.ts';
 import type { WhatapApiClient } from '../src/api/client.ts';
 import { CATALOG_RAW } from '../src/data/mxql-catalog.ts';
@@ -34,6 +36,8 @@ function setup(result: unknown[] = ROW) {
   registerYardTools(server, client);
   registerMeshTools(server, client);
   registerPromqlTools(server, client);
+  registerErrorTools(server, client);
+  registerTransactionTools(server, client);
   const call = (name: string, args: Record<string, unknown>) =>
     (server as any)._tools.get(name).callback(args);
   return { sent, call };
@@ -45,13 +49,15 @@ const H = 3_600_000;
 const TEXT_PATH = Object.keys(CATALOG_RAW).find(
   (k) => k.startsWith('mxql/') && !scanMarkers(CATALOG_RAW[k]).hasMarkers
 )!;
-const PATH_ONLY = 'v2/sys/server_base';
+const PATH_ONLY = 'v2/custom/not_in_catalog'; // not in the catalog → path endpoint
 
 const defaults: Record<string, Record<string, unknown>> = {
   whatap_query_data: { projectCode: 1, path: PATH_ONLY, timeRange: '5m', limit: 100 },
   whatap_create_promql: { projectCode: 1, name: 'q', query: 'up', timeRange: '5m' },
   whatap_apm_anomaly: { projectCode: 1, timeRange: '5m', sensitivity: 'medium' },
   whatap_service_topology: { projectCode: 1, timeRange: '1h' },
+  whatap_error_summary: { projectCode: 1, timeRange: '1h', limit: 20, stackLines: 0 },
+  whatap_transaction_summary: { projectCode: 1, timeRange: '1h', orderBy: 'time', limit: 20 },
 };
 const TOOLS = Object.keys(defaults);
 
@@ -77,7 +83,7 @@ describe('every time-windowed tool sends the absolute window it was given', () =
     vi.setSystemTime(KST_0900);
     const { sent, call } = setup();
     await call(tool, defaults[tool]);
-    const span = { whatap_service_topology: H }[tool] ?? 5 * 60_000;
+    const span = { whatap_service_topology: H, whatap_error_summary: H, whatap_transaction_summary: H }[tool] ?? 5 * 60_000;
     for (const s of sent) {
       expect(s.etime).toBe(KST_0900);
       expect(s.etime - s.stime).toBe(span);
@@ -216,5 +222,20 @@ describe('whatap_query_data limit', () => {
     const res = await call('whatap_query_data', { projectCode: 1, query: 'up', timeRange: '5m', limit: MAX_LIMIT + 1 });
     expect(sent).toEqual([]);
     expect(res.isError).toBe(true);
+  });
+});
+
+describe('argument errors are not reported as a missing path', () => {
+  it('a 32-day window whose message holds ".404Z" still says 32 days', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-05-14T00:00:00.404Z'));
+    try {
+      const { sent, call } = setup();
+      const res = await call('whatap_query_data', { ...defaults.whatap_query_data, timeRange: '32d' });
+      expect(sent).toEqual([]);
+      expect(res.content[0].text).toContain('32 days');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

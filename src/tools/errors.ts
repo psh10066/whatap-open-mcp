@@ -22,8 +22,8 @@ import { z } from "../mcp/schema.js";
 import type { McpServer } from "../mcp/server.js";
 import type { WhatapApiClient } from "../api/client.js";
 import type { MxqlResult } from "../api/types.js";
-import { parseTimeRange } from "../utils/time.js";
-import { PARAM_PROJECT_CODE } from "../utils/descriptions.js";
+import { resolveTimeWindow, requestedWindow } from "../utils/time.js";
+import { PARAM_PROJECT_CODE, PARAM_STIME, PARAM_ETIME } from "../utils/descriptions.js";
 import {
   classifyAndBuildError,
   appendNextSteps,
@@ -31,7 +31,9 @@ import {
   extractServerError,
 } from "../utils/response.js";
 import { MXQL_PAGE_KEY } from "../api/client.js";
+import { kstRange } from "../utils/format.js";
 import {
+  STAT_TIMEOUT_MS,
   GROUP_CAP,
   errorStatQuery,
   httpcStatQuery,
@@ -40,8 +42,6 @@ import {
   isHourlyWindow,
 } from "../yard/stat-adaptors.js";
 
-/** The server rejects windows of 32 days or more. */
-const MAX_WINDOW_MS = 32 * 86_400_000;
 /**
  * Ranked errors scanned for stacks. Agent-generated errors have no stack and
  * often fill the top ranks, so stacks are looked up further down than the
@@ -63,30 +63,30 @@ export const ERRORSNAP_LINE = "ERRORSNAP {snap:snapSeq, key:stack, timefield:tt}
  */
 export function lastSeenColumn(hourly: boolean): { header: string; note: string } {
   return hourly
-    ? { header: "Last hour", note: "Last hour is the start of the last hour the row occurred in (windows of a day or more read hourly statistics)." }
-    : { header: "Last 5 min", note: "Last 5 min is the start of the last 5-minute interval the row occurred in (windows under a day read 5-minute statistics)." };
+    ? { header: "Last hour (UTC)", note: "Last hour is the start, in UTC (KST = UTC+9), of the last hour the row occurred in (windows of a day or more read hourly statistics)." }
+    : { header: "Last 5 min (UTC)", note: "Last 5 min is the start, in UTC (KST = UTC+9), of the last 5-minute interval the row occurred in (windows under a day read 5-minute statistics)." };
 }
 
-type Row = Record<string, unknown>;
+export type Row = Record<string, unknown>;
 
-function n(row: Row, key: string): number {
+export function n(row: Row, key: string): number {
   const v = row[key];
   const x = typeof v === "number" ? v : typeof v === "string" ? parseFloat(v) : NaN;
   return Number.isFinite(x) ? x : 0;
 }
 
-function s(row: Row, key: string): string {
+export function s(row: Row, key: string): string {
   const v = row[key];
   return typeof v === "string" ? v : "";
 }
 
 /** Escape a value for a markdown table cell. */
-function cell(text: string, max = 120): string {
+export function cell(text: string, max = 120): string {
   const t = text.replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
   return t.length > max ? t.slice(0, max - 1) + "…" : t;
 }
 
-function iso(ms: number): string {
+export function iso(ms: number): string {
   return ms > 0 ? new Date(ms).toISOString().replace(".000Z", "Z") : "-";
 }
 
@@ -110,16 +110,23 @@ export function coverageNote(cov: Coverage | null, exactTotal: number | null): s
   const short = exactTotal !== null ? cov.covered < Math.round(exactTotal) : cov.groups >= GROUP_CAP;
   if (!short) return null;
   const of = exactTotal !== null ? ` of ${Math.round(exactTotal).toLocaleString()}` : "";
+  // Without the share a model re-ran the summary in quarters to check a 0.04% cut (2026-12-11)
+  const missing = exactTotal ? (exactTotal - cov.covered) / exactTotal : null;
+  const share = missing !== null ? `, ${(missing * 100).toFixed(missing < 0.001 ? 2 : 1)}% missing` : "";
+  const advice =
+    missing !== null && missing < 0.01
+      ? "At this share the ranking above holds; there is no need to split the window to check it."
+      : "Narrow the time range for complete rankings.";
   return (
     `**Incomplete**: the server keeps ${GROUP_CAP.toLocaleString()} groups and dropped the rest ` +
-    `(${cov.covered.toLocaleString()}${of} counted in ${cov.groups.toLocaleString()} groups). ` +
-    "Counts and ranks below cover only the kept groups; the WhaTap UI statistics screen shows the same cut. " +
-    "Narrow the time range for complete rankings."
+    `(${cov.covered.toLocaleString()}${of} counted${share}, in ${cov.groups.toLocaleString()} groups). ` +
+    "Counts and ranks in the table above cover only the kept groups; the WhaTap UI statistics screen shows the same cut. " +
+    advice
   );
 }
 
 /** Run tasks with at most `limit` in flight, keeping input order. */
-async function pool<T>(tasks: (() => Promise<T>)[], limit: number): Promise<PromiseSettledResult<T>[]> {
+export async function pool<T>(tasks: (() => Promise<T>)[], limit: number): Promise<PromiseSettledResult<T>[]> {
   const out: PromiseSettledResult<T>[] = new Array(tasks.length);
   let next = 0;
   const worker = async () => {
@@ -157,6 +164,8 @@ export function registerErrorTools(server: McpServer, client: WhatapApiClient): 
         .string()
         .default("1h")
         .describe('Time range (default: "1h"). Examples: "30m", "6h", "1d". Must be under 32 days. From 1 day on, hourly statistics are read.'),
+      stime: z.string().optional().describe(PARAM_STIME),
+      etime: z.string().optional().describe(PARAM_ETIME),
       limit: z
         .number()
         .default(20)
@@ -166,16 +175,11 @@ export function registerErrorTools(server: McpServer, client: WhatapApiClient): 
         .default(15)
         .describe("Stack lines shown per error (default 15, 0 = no stacks). Stacks are shown for up to 5 errors."),
     },
-    async ({ projectCode, timeRange, limit, stackLines }) => {
+    async ({ projectCode, timeRange, stime: stimeArg, etime: etimeArg, limit, stackLines }) => {
       const tool = "whatap_error_summary";
       try {
-        const { stime, etime } = parseTimeRange(timeRange);
-        if (etime - stime >= MAX_WINDOW_MS) {
-          return {
-            content: [{ type: "text" as const, text: `**Rejected before sending**: the server refuses windows of 32 days or more (got "${timeRange}").` }],
-            isError: true,
-          };
-        }
+        // Also rejects windows of 32 days or more before sending
+        const { stime, etime, label } = resolveTimeWindow({ timeRange, stime: stimeArg, etime: etimeArg });
         const top = Math.max(1, Math.min(100, Math.floor(limit)));
         const withStack = stackLines > 0;
         const err = errorStatQuery(stime, etime, withStack ? Math.max(top, STACK_SCAN) : top);
@@ -191,7 +195,7 @@ export function registerErrorTools(server: McpServer, client: WhatapApiClient): 
         const names = Object.keys(queries) as (keyof typeof queries)[];
         const settled = await pool(
           names.map((k) => () =>
-            client.executeMxqlText(projectCode, { stime, etime, mql: queries[k], limit: 100_000 })
+            client.executeMxqlText(projectCode, { stime, etime, mql: queries[k], limit: 100_000 }, { timeoutMs: STAT_TIMEOUT_MS })
           ),
           CONCURRENCY
         );
@@ -205,7 +209,7 @@ export function registerErrorTools(server: McpServer, client: WhatapApiClient): 
               toolName: tool,
               serverMessage: serverError,
               projectCode,
-              timeRange,
+              timeRange: label,
               echo: {
                 endpoint: "mxql/text",
                 sentMql: queries[names[i]],
@@ -231,7 +235,7 @@ export function registerErrorTools(server: McpServer, client: WhatapApiClient): 
         const lines: string[] = [
           `## Error Summary — Project ${projectCode}`,
           "",
-          `**Window**: ${iso(stime)} → ${iso(etime)} (${timeRange}) | **Errors**: ${Math.round(errTotal).toLocaleString()} | **Error classes**: ${classRows.length}`,
+          `**Window**: ${iso(stime)} → ${iso(etime)}${kstRange(stime, etime)}${label.includes("→") ? "" : ` (${label})`} | **Errors**: ${Math.round(errTotal).toLocaleString()} | **Error classes**: ${classRows.length}`,
           `**Source**: \`${err.path}\` and \`${httpc.path}\`, the queries behind the WhaTap UI statistics screens.`,
           last.note,
           "",
@@ -327,7 +331,7 @@ export function registerErrorTools(server: McpServer, client: WhatapApiClient): 
 
         return { content: [{ type: "text" as const, text: appendNextSteps(lines.join("\n"), tool) }] };
       } catch (err) {
-        return classifyAndBuildError(err, { toolName: tool, projectCode, timeRange });
+        return classifyAndBuildError(err, { toolName: tool, projectCode, timeRange: requestedWindow(timeRange, stimeArg, etimeArg) });
       }
     }
   );

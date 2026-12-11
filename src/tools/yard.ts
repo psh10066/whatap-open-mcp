@@ -4,11 +4,16 @@
 import { z } from "../mcp/schema.js";
 import type { McpServer } from "../mcp/server.js";
 import type { WhatapApiClient } from "../api/client.js";
-import { formatMxqlResponse } from "../utils/format.js";
+import { formatMxqlResponse, kstAt } from "../utils/format.js";
 import { formatPromqlResponse, formatOpenMetricsList } from "../utils/format-promql.js";
-import { resolveTimeWindow, requestedWindow } from "../utils/time.js";
-import { checkLimit } from "../api/limits.js";
+import { resolveTimeWindow, requestedWindow, parseDuration, TimeArgumentError } from "../utils/time.js";
+import { checkLimit, MAX_LIMIT } from "../api/limits.js";
+import { categoryWindows, expectedSpacing, onlyRollup, downsampleRows, rawWindowOf, recordSpacing, spacingLabel } from "../utils/downsample.js";
+import { groupSqlstat } from "../yard/sqlstat-group.js";
+import { applyColumnFilters, filterableColumns } from "../yard/column-filter.js";
 import {
+  DESCRIBE_QUERY_CASES,
+  DESCRIBE_QUERY_HINT,
   PARAM_PROJECT_CODE,
   PARAM_TIME_RANGE_OPTIONAL,
   PARAM_STIME,
@@ -405,7 +410,7 @@ export function registerYardTools(
           }
 
           lines.push(
-            '**Next**: Call `whatap_describe_query(path)` to see parameters and fields, or `whatap_query_data(projectCode, path)` to execute directly.'
+            `**Next**: \`whatap_query_data(projectCode, path)\` to execute directly (${DESCRIBE_QUERY_HINT}).`
           );
 
           // ── OpenMetrics discovery ──
@@ -499,7 +504,7 @@ export function registerYardTools(
           }
           lines.push(
             "",
-            "**Next**: Call `whatap_describe_query(path)` to see query details."
+            `**Next**: \`whatap_query_data(projectCode, path)\` to execute (${DESCRIBE_QUERY_HINT}).`
           );
           return {
             content: [{ type: "text" as const, text: lines.join("\n") }],
@@ -579,8 +584,9 @@ export function registerYardTools(
     "Describe a specific MXQL query path or an OpenMetrics metric in detail. " +
       "Shows parameters, output fields, header types, and raw MXQL.\n\n" +
       "WHEN TO CALL:\n" +
-      "- Only when the user asks what a query does or what fields it returns.\n" +
-      "- Do NOT call this as a prerequisite before whatap_query_data — just call query_data directly.\n" +
+      "- When the user asks what a query does or what fields it returns.\n" +
+      `- Before whatap_query_data only for ${DESCRIBE_QUERY_CASES}. Otherwise do NOT call this as a prerequisite — ` +
+      "call query_data directly.\n" +
       "- query_data already returns formatted results with field names and units.\n\n" +
       'MXQL example: whatap_describe_query(path="v2/sys/server_base")\n' +
       'OpenMetrics example: whatap_describe_query(metric="node_cpu_seconds_total", projectCode=3730)',
@@ -663,7 +669,7 @@ export function registerYardTools(
           lines.push(
             `**Suggested PromQL**: \`${suggested}\``,
             "",
-            `**Create reusable query**: \`whatap_create_promql(projectCode=${projectCode}, name="...", query="${suggested}")\``,
+            `**Run it**: \`whatap_query_data(projectCode=${projectCode}, query="${suggested}")\``,
           );
 
           return {
@@ -770,11 +776,8 @@ export function registerYardTools(
           const hasModifiers = metadata.categories.some((c) =>
             /\{[^}]+\}/.test(c)
           );
-          if (hasModifiers) {
-            lines.push(
-              "*`{m5}` = 5-min rollup (ranges >1h), `{h1}` = 1-hour rollup (ranges >3d)*"
-            );
-          }
+          const windows = hasModifiers ? categoryWindows(metadata.raw) : undefined;
+          if (windows) lines.push(`*Reads ${windows}.*`);
           lines.push("");
         }
 
@@ -810,6 +813,17 @@ export function registerYardTools(
               ""
             );
           }
+        }
+
+        // Column filters — SELECT columns a param can filter on the server (whatap_query_data)
+        const filterable = metadata.raw ? filterableColumns(metadata.raw, Object.keys(metadata.headerTypes)) : [];
+        if (filterable.length > 0) {
+          lines.push(
+            `**Column filters** (server-side equality, pass as params to whatap_query_data): ` +
+              `${filterable.map((c) => `\`$${c}\``).join(", ")}. ` +
+              `Example: params={"$${filterable.includes("mountPoint") ? "mountPoint\": \"/" : `${filterable[0]}": "<value>`}"}`,
+            ""
+          );
         }
 
         // Output fields — annotated with units, oid suppressed when oname present
@@ -997,21 +1011,28 @@ export function registerYardTools(
     "Execute a data query. Call this directly when you know the projectCode — no prerequisite tools needed.\n\n" +
       "THREE MODES:\n" +
       '- MXQL: whatap_query_data(projectCode=X, path="v2/sys/server_base")\n' +
-      '- PromQL: whatap_query_data(projectCode=X, query="rate(node_cpu[5m])")\n' +
-      '- Saved: whatap_query_data(projectCode=X, savedQuery="CPU by Pod")\n\n' +
+      '- PromQL: whatap_query_data(projectCode=X, query="rate(node_cpu[5m])"). Evaluated once, at the window end: ' +
+      'one point per series. For a series over the window, use a subquery: query="sum(rate(node_cpu[5m]))[1h:5m]"\n' +
+      '- Saved (only where whatap_create_promql is offered): whatap_query_data(projectCode=X, savedQuery="CPU by Pod")\n\n' +
       "COMMON PATHS (use directly — no need to call data_availability or describe_query first):\n" +
-      "- Server: cpu/mem → v2/sys/server_base, disk % per mount → mxql/v2/sys/server_disk_usedPercent, net → mxql/v2/sys/server_network_io\n" +
+      "- Server: cpu/mem → v2/sys/server_base, disk % per mount → mxql/v2/sys/server_disk_usedPercent (one mount: params {\"$mountPoint\": \"/\"}), net → mxql/v2/sys/server_network_io\n" +
       "- APM: tps/response/error → v2/app/tps_pcode, v2/app/resp_time_pcode, v2/app/tx_error_pcode\n" +
       "- APM per agent: → v2/app/tps_oid, v2/app/resp_time_oid, v2/app/act_tx/act_tx_oid\n" +
-      "- K8s: pods/nodes/events → v2/container/kube_pod, v2/container/kube_node, v2/container/kube_event\n" +
-      "- Container: → v2/container/container_stat\n" +
-      "- DB active sessions: → v2/db/instance_active_session\n" +
-      "- DB SQL stats: → db_oracle_dma_sqlstat_top_elapse, db_postgresql_sqlstat_top_elapse, db_mysql_sqlstat_top_elapse\n\n" +
+      "- K8s: pods/nodes/events → mxql/v2/container/kube_pod_stat, mxql/v2/container/kube_node_list, mxql/v2/container/kube_event\n" +
+      "- Container: top CPU/memory → mxql/v2/container/container_cpu_top5, mxql/v2/container/container_mem_top5\n" +
+      "- DB (MySQL) sessions and counters: → mxql/v2/db/db_mysql_counter_perf\n" +
+      "- DB SQL stats: → mxql/v2/db/db_mysql_sqlstat_top_elapse, mxql/v2/db/db_postgresql_sqlstat_top_elapse, mxql/v2/db/db_oracle_dma_sqlstat_top_elapse\n" +
+      "- Which transactions or SQL were slow, with names: → whatap_transaction_summary. Which errors: → whatap_error_summary\n\n" +
       "If the path returns no data, THEN call data_availability(projectCode=X) to find the right path.\n\n" +
+      "One server or agent by name: params={\"$oname\": \"<name>\"} on queries that return an oname column (e.g. server disk); " +
+      "otherwise get its OID from whatap_list_agents and pass params={\"$oid\": \"<oid>\"}.\n\n" +
       'Pass params for MXQL queries that accept $-prefixed variables. Use the variable name as ' +
-      'the key: params={"$oid": "12345", "$field": "gc_time"} (a bare "oid" is accepted too). ' +
-      "Call whatap_describe_query(path) first — a query whose SELECT contains $field returns no " +
-      "metric column until you supply it.",
+      'the key: params={"$oid": "12345", "$field": "gc_time"} on mxql/v2/app/app_gc (a bare "oid" is accepted too). ' +
+      'A param named after one of the query\'s columns filters rows on the server by equality, e.g. ' +
+      'params={"$oname": "web-01", "$mountPoint": "/"} on mxql/v2/sys/server_disk_usedPercent. ' +
+      `Skip whatap_describe_query except for ${DESCRIBE_QUERY_CASES}. ` +
+      "COMMON PATHS need no describe_query.\n\n" +
+      "Table times are UTC (KST = UTC+9); the Period line repeats the window in KST.",
     {
       projectCode: z.number().describe(PARAM_PROJECT_CODE),
       path: z.string().optional().describe(PARAM_MXQL_PATH),
@@ -1020,13 +1041,13 @@ export function registerYardTools(
         .optional()
         .describe(
           'PromQL expression to execute (e.g., "rate(node_cpu_seconds_total[5m])"). ' +
-            "For reusable queries, use whatap_create_promql first."
+            "Evaluated at the window end only; wrap it as expr[<window>:<step>] (e.g. [1h:5m]) for a series over the window."
         ),
       savedQuery: z
         .string()
         .optional()
         .describe(
-          'Name of a saved PromQL query (created with whatap_create_promql). ' +
+          'Name of a saved PromQL query (created with whatap_create_promql, where that tool is offered). ' +
             'Example: "CPU by Pod"'
         ),
       timeRange: z
@@ -1044,9 +1065,28 @@ export function registerYardTools(
       limit: z
         .number()
         .default(100)
-        .describe("Maximum rows to return (default: 100, 1 to 100,000)."),
+        .describe("Maximum rows to return (default: 100, 1 to 100,000). Server metrics come every 5 s, so 20 minutes of one " +
+          "series is 240 rows: raise limit or use downsample. With downsample, the rows shown after bucketing."),
+      downsample: z
+        .string()
+        .optional()
+        .describe(
+          'MXQL time series only: bucket the rows into intervals per entity, e.g. "1m", "5m", "1h". ' +
+            "Each metric becomes the bucket average with <metric>_min and <metric>_max, plus samples. " +
+            "Fetches up to 100,000 raw rows for the window, so an hour or a day reads whole instead of " +
+            'its first minutes. Use it for any window longer than a few minutes, e.g. downsample="1m" for 1h. ' +
+            "Longer windows come back as server rollups (server metrics: 5-minute records past 1h, hourly past 3d; " +
+            'APM counters: 5-minute past 6h; describe_query shows the windows of each query), so a bucket at or below that size has no effect, e.g. use "15m" or more for 6h of disk.'
+        ),
+      fullTable: z
+        .boolean()
+        .optional()
+        .describe(
+          "For programs that parse the result, not for reading: skip the 60,000-character table cap. " +
+            "A large window can return megabytes."
+        ),
     },
-    async ({ projectCode, path, query, savedQuery, timeRange, stime: stimeArg, etime: etimeArg, params, limit }) => {
+    async ({ projectCode, path, query, savedQuery, timeRange, stime: stimeArg, etime: etimeArg, params, limit, downsample, fullTable }) => {
       try {
         checkLimit(limit);
       } catch (err) {
@@ -1070,7 +1110,7 @@ export function registerYardTools(
                 text:
                   `**Error**: Saved query "${savedQuery}" not found for project ${projectCode}.\n\n` +
                   `**Available saved queries**: ${list}\n\n` +
-                  `Create new queries with \`whatap_create_promql\`.`,
+                  `Run the PromQL directly with \`query=\`, or save it with \`whatap_create_promql\` where that tool is offered.`,
               },
             ],
             isError: true,
@@ -1182,10 +1222,30 @@ export function registerYardTools(
           stime: stimeArg,
           etime: etimeArg,
         });
+        // Downsampling buckets in the MCP, so it needs the whole window from the server
+        const bucketMs = downsample ? parseDuration(downsample) : 0;
+        if (downsample && bucketMs < 5_000) {
+          throw new TimeArgumentError(`downsample "${downsample}" is below the 5s collection interval.`);
+        }
+        const fetchLimit = bucketMs ? MAX_LIMIT : limit;
 
         // Local catalog priority: if raw MXQL exists in catalog, use text endpoint
-        const catalogInfo = describeMql(path);
-        const rawMxql = catalogInfo?.raw;
+        // A bare path ("v2/sys/server_disk_usedPercent") misses the catalog, whose keys
+        // carry "mxql/", and went to the path endpoint. Measured 2026-12-11 on 12
+        // common paths: where the path endpoint worked, the catalog text gave the
+        // same rows; for server_disk_usedPercent it returned 0 rows and for
+        // db_mysql_counter_perf an error, while the text worked. So run the
+        // catalog text for bare paths too, unless it still has yard markers
+        // (only the server can fill those).
+        const prefixed = describeMql(`mxql/${path.replace(/^\//, "")}`);
+        const catalogInfo =
+          describeMql(path) ?? (prefixed?.raw && !scanMarkers(prefixed.raw).hasMarkers ? prefixed : null);
+        // MySQL Top SQL: sum per statement over the window, as the console does
+        const sqlstatGrouped = catalogInfo?.raw ? groupSqlstat(path, catalogInfo.raw) : null;
+        // Params named after a SELECT column filter on the server (e.g. $mountPoint)
+        const colFilter = applyColumnFilters(sqlstatGrouped ?? catalogInfo?.raw ?? "", params);
+        const rawMxql = catalogInfo?.raw ? colFilter.mql : undefined;
+        const queryParams = catalogInfo?.raw ? colFilter.params : params;
 
         // ── State C: pre-execution guard ────────────────────────────────
         // A template that still carries yard markers cannot be executed as raw
@@ -1230,24 +1290,24 @@ export function registerYardTools(
           param: params,
           stime,
           etime,
-          limit,
+          limit: fetchLimit,
           pageKey: MXQL_PAGE_KEY,
         };
 
-        const result = usingText
+        let result = usingText
           ? await client.executeMxqlText(projectCode, {
               stime,
               etime,
               mql: sentMql,
-              limit,
-              param: params,
+              limit: fetchLimit,
+              param: queryParams,
             })
           : await client.executeMxqlPath(projectCode, {
               stime,
               etime,
               mql: sentMql,
-              limit,
-              param: params,
+              limit: fetchLimit,
+              param: queryParams,
             });
 
         const rawRowCount = Array.isArray(result) ? result.length : 0;
@@ -1322,7 +1382,101 @@ export function registerYardTools(
 
         const baseCategory = catalogInfo?.entry.baseCategories[0];
 
+        const notes: string[] = [];
+        // $oid is a query variable (OIDSET), not a column filter, but it narrows rows the same way.
+        // Report only what narrowed the rows: $oid when the query uses it, and applied column filters.
+        // A param the query neither uses nor has as a column is ignored by the server; saying "filtered"
+        // then made a cross-server result look like one server's (9 of 48 v2/sys queries take no $oid).
+        const uses = (name: string) => !!rawMxql && new RegExp(`\\$${name}\\b`).test(rawMxql);
+        const oidParam = params?.["$oid"] ?? params?.["oid"];
+        const filtered = [...(oidParam && uses("oid") ? [["oid", oidParam]] : []), ...Object.entries(colFilter.applied)];
+        if (rawMxql && filtered.length) {
+          notes.push(`> **Filtered on the server**: ${filtered.map(([c, v]) => `\`${c}\` = "${v}"`).join(", ")}.`);
+        }
+        const unused = rawMxql
+          ? Object.keys(queryParams ?? {}).map((k) => k.replace(/^\$/, "")).filter((n) => !uses(n))
+          : [];
+        if (unused.length) {
+          notes.push(
+            `> **Not applied**: ${unused.map((n) => `\`$${n}\``).join(", ")} is neither a variable nor a column of this query, ` +
+              "so it did not narrow the rows. whatap_describe_query lists what a query takes."
+          );
+        }
+        // Long windows come back as server rollups while the catalog grain still
+        // says 5s; measure the rows instead (2026-12-11: a 6h disk query was 5-minute records)
+        const rowsIn = Array.isArray(result) ? (result as Record<string, unknown>[]) : [];
+        // Measured from the rows; when they cannot show it (one timestamp left after the limit), from the CATEGORY map
+        const spacing = recordSpacing(rowsIn) ??
+          (rowsIn.some((r) => typeof r["time"] === "number") ? expectedSpacing(catalogInfo?.raw, etime - stime) : undefined);
+        // Compare with this query's own grain (5s, 15s for act_tx, 5m for _daily), not a fixed 5s.
+        // Only a time series has a bucket grain to compare with; snapshots, rankings and stat rows
+        // (5-minute statistics by design) are not rollups (a 15s act_tx snapshot read "server rollup", 2026-12-11)
+        const grainToken = querySem.grain.match(/\b(\d+[smhd]) bucket\b/)?.[1];
+        const grainMs = grainToken ? parseDuration(grainToken) : undefined;
+        if (spacing && grainMs && spacing > grainMs) {
+          const rec = spacingLabel(spacing);
+          querySem.grain = querySem.grain.replace(/\b\d+[smhd] bucket\b/, `${rec} bucket (server rollup)`);
+          const rawWindow = rawWindowOf(catalogInfo?.raw);
+          const only = onlyRollup(catalogInfo?.raw);
+          notes.push(
+            `> **The server returned ${rec} records for this window**, not ${spacingLabel(grainMs)} samples` +
+              (only
+                ? `: this query reads only \`{${only}}\` rollup records, at any window.`
+                : rawWindow ? `: this query reads ${spacingLabel(grainMs)} data only for windows up to ${rawWindow}.` : " (long windows read rollups).") +
+              ` Peaks shorter than one record are averaged away${bucketMs ? ", and `_min` / `_max` are ranges of those records" : ""}` +
+              (only ? "." : `; for exact peaks, query a window of at most ${rawWindow ?? "an hour"}.`) +
+              (bucketMs && bucketMs <= spacing
+                ? ` downsample="${downsample}" therefore had no effect: buckets are not larger than one record; use a larger bucket or a shorter window.`
+                : "")
+          );
+        }
+        if (sqlstatGrouped) {
+          notes.push(
+            "> **Summed per statement over the window** (oname + query_hash), as the console's Top SQL screen does: " +
+              "`elapsed_time` and `execute_count` are totals, `elapsed_max` the largest single value. " +
+              "The catalog query alone returns one row per collection interval. " +
+              "`datname` / `usename` / `client_hostname` are left out: this API returns them as unresolved hashes."
+          );
+        }
+        if (bucketMs && Array.isArray(result)) {
+          const raw = result as Record<string, unknown>[];
+          const ds = downsampleRows(raw, bucketMs, raw.filter((r) => !r["_head_"] && !r["error"]).length >= MAX_LIMIT);
+          if (!ds) {
+            notes.push(`> downsample="${downsample}" was not applied: these rows have no time column or no numeric metric.`);
+          } else {
+            result = ds.rows as typeof result;
+            // Grain names the rows shown: a 6h query read as "5-minute bucket" while its rows were 15m buckets (2026-12-11)
+            // Not when the bucket is no larger than one record: those rows are still the records (see the note above)
+            if (!(spacing && bucketMs <= spacing)) {
+              querySem.grain = querySem.grain.replace(
+                /\b(\S+) bucket(?: \(server rollup\))?/,
+                (_m, rec: string) => `${spacingLabel(bucketMs)} bucket (downsampled from ${rec} records)`
+              );
+            }
+            notes.push(
+              `> **Downsampled** ${ds.inputRows.toLocaleString("en-US")} raw rows into ${downsample} buckets per entity: ` +
+                `${ds.metrics.map((m) => `\`${m}\``).join(", ")} is the bucket average, \`<metric>_min\` / \`<metric>_max\` its range, ` +
+                "`samples` the raw rows in the bucket. Rows counts buckets. Buckets align to the clock, so the first and last can cover part of a bucket (fewer samples)."
+            );
+            if (bucketMs >= 86_400_000) {
+              notes.push("> Buckets are aligned to UTC: a 1-day bucket runs 00:00–24:00 UTC (09:00–09:00 KST).");
+            }
+            if (ds.cutAt !== undefined) {
+              const at = new Date(ds.cutAt).toISOString().replace(".000Z", "Z");
+              notes.push(
+                `> **Raw rows hit the ${MAX_LIMIT.toLocaleString("en-US")}-row cap** at ${new Date(ds.lastTime).toISOString()}${kstAt(ds.lastTime)}. ` +
+                  `Buckets from ${at}${kstAt(ds.cutAt)} on are not shown (the one in progress was partial). ` +
+                  `Continue with stime="${at}" (same etime), or narrow the query ($oid).`
+              );
+            }
+          }
+        }
+
         const text = formatMxqlResponse(result, {
+          notes,
+          downsampled: !!bucketMs,
+          recordMs: spacing && grainMs && spacing > grainMs ? spacing : grainMs,
+          maxTableChars: fullTable ? Infinity : undefined,
           title: path,
           maxRows: limit,
           queryMeta: { stime, etime },
@@ -1340,7 +1494,9 @@ export function registerYardTools(
       } catch (err) {
         // Fuzzy path suggestions on "not found" errors
         const errMsg = (err as Error).message ?? String(err);
-        if (errMsg.includes("not found") || errMsg.includes("404")) {
+        // Not for argument errors: a bare "404" matched a time like ".404Z" in the 32-day message, which then
+        // read as "path not found" (flaky test, 2026-12-11). The API's own 404 reads "WhaTap API error (404)".
+        if (!(err instanceof TimeArgumentError) && (errMsg.includes("not found") || errMsg.includes("(404)"))) {
           const suggestions = fuzzyMatch(path, 5);
           const lines = [`**Error**: MXQL path "${path}" not found on the server.`];
           if (suggestions.length > 0) {

@@ -2,6 +2,7 @@
 // Result type classification for MXQL query responses.
 // Derives semantic metadata from path naming conventions and catalog entry data.
 
+import { onlyRollup } from "./downsample.js";
 export interface ResultSemantics {
   resultType:
     | "timeseries"
@@ -48,10 +49,9 @@ export function classifyResultType(
   const filename = path.split("/").pop() ?? "";
   const normalized = opts?.selectFields ? normalizeFields(opts.selectFields) : [];
   const hasTimeField = normalized.includes("time");
-  const hasGroupTime =
-    opts?.rawMxql?.includes("timeunit:") ||
-    opts?.rawMxql?.includes("GROUP") ||
-    false;
+  // Grouped by time only with a timeunit; a plain GROUP (a project total) is one row, not a series
+  // (server_total_core_count read "timeseries … 5s bucket" with no time column, 2026-12-11)
+  const hasGroupTime = opts?.rawMxql?.includes("timeunit:") ?? false;
 
   // --- Entity level from path suffix ---
   let entityLevel: ResultSemantics["entityLevel"] = "unknown";
@@ -90,7 +90,12 @@ export function classifyResultType(
 
   // --- Time bucket ---
   let timeBucket = "5s";
-  if (/_daily/i.test(filename)) timeBucket = "5m";
+  // A query that reads only one rollup has that record interval whatever its name says:
+  // the _month queries read {h1} (hourly) but were labelled "1d" (2026-12-11)
+  const only = onlyRollup(opts?.rawMxql);
+  if (only === "m5") timeBucket = "5m";
+  else if (only === "h1") timeBucket = "1h";
+  else if (/_daily/i.test(filename)) timeBucket = "5m";
   else if (/_month/i.test(filename)) timeBucket = "1d";
   else if (/act_tx|active_stat/i.test(filename)) timeBucket = "15s";
 
@@ -130,15 +135,15 @@ export function classifyResultType(
 /** Format a compact semantic header line for query output. */
 export function formatSemanticHeader(
   sem: ResultSemantics,
-  rows: { displayed: number; total: number }
+  rows: { displayed: number; total: number; truncated?: boolean }
 ): string {
   const parts = [
     `**Result**: ${sem.resultType}`,
     `**Grain**: ${sem.grain}`,
   ];
-  const trunc = rows.displayed >= rows.total;
-  // With server-side limit, displayed===total doesn't guarantee completeness
-  parts.push(`**Rows**: ${rows.displayed}${trunc ? "+" : ""}`);
+  // "+" when the server may hold more rows than the limit let through. The old
+  // test (displayed >= total) was true exactly when nothing was cut (2026-12-11).
+  parts.push(`**Rows**: ${rows.displayed}${rows.truncated ? "+ (limit reached, more rows exist)" : ""}`);
   if (!sem.rankingSafe) {
     parts.push(`**Sort**: ${sem.sort}`);
   }

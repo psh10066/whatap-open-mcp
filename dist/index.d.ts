@@ -1,3 +1,3 @@
-declare const VERSION = "1.5.3-psh10066-1";
+declare const VERSION = "1.5.3-psh10066-2";
 
 export { VERSION };

@@ -7,6 +7,147 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3-psh10066-2] - 2026-12-11
+
+Checked against the WhaTap console statistics screens, the kafka-exporter
+/metrics endpoint and raw rows on 2026-12-11.
+
+### Added (fork)
+- `whatap_error_summary` from JaejinSong/feat/error-summary (closed PR #24), with
+  its follow-up fixes, now taking `stime`/`etime`.
+- `whatap_transaction_summary`: transactions and SQL ranked by total time, calls,
+  errors or max time over a window, with names, from the console's
+  `transaction_stat*` / `sql_stat*` templates. Reports the exact total and the
+  share the 10,000-group cut left out.
+- `whatap_query_data` `downsample` ("1m", "5m", "1h"): fetches up to 100,000 raw
+  rows and returns per-entity buckets with avg / `_min` / `_max` / `samples`.
+  A capped input drops its partial last bucket and says where to continue.
+- Table output cap: cells cut at 300 characters on one line, tables at 60,000
+  characters at a row boundary. `fullTable` turns the table cap off for
+  programs that parse the result.
+- `whatap_list_agents` shows the OID of server and APM agents that reported in
+  the last few minutes (the agents API has none), so a question about one server
+  by name can go straight to `$oid`.
+- MySQL Top SQL paths (`mxql/v2/db/db_mysql_sqlstat_top_*`) sum per statement over
+  the window, as the console's Top SQL screen does; the catalog query returns one
+  row per collection interval. Matched the console's top 8 on 2026-12-11.
+- `downsample` says when the server returned rollup records (long windows), that
+  `_min` / `_max` are then ranges of those records, and that day buckets are UTC.
+- Statistics templates get a 90s per-query timeout (a 30-day SQL query took 27s
+  against the default 30s).
+- Params named after one of the query's SELECT columns filter rows on the
+  server by equality, e.g. `{"$oname": "web-01", "$mountPoint": "/"}` on
+  `server_disk_usedPercent`; the result says which filters were applied, and
+  `whatap_describe_query` lists each query's filterable columns.
+- Times in KST after the UTC ones on Period / Window lines and truncation notes.
+  Table times stay UTC.
+- The grain reports the measured record interval (e.g. `5-minute bucket (server
+  rollup)`) and up to which window a query reads 5-second data.
+- `downsample` says when it had no effect because records were already that large.
+
+### Fixed (fork)
+- Descriptions now match behaviour: `sensitivity` lists the actual anomaly
+  thresholds (only the TPS drop uses σ), the shared timeRange text no longer
+  claims a 5m default where the tool defaults to 1h, projectCode no longer
+  says to call list_projects first, and PromQL hints point to
+  `whatap_query_data(query=...)` instead of `whatap_create_promql`.
+- Outputs: Summary of downsampled rows takes each metric's range from
+  `_min` / `_max` instead of listing them (they pushed `memory_pused` out of the
+  five slots); the 10,000-group note points at the table above it; error
+  summary time columns say UTC; anomaly spike times and the topology window
+  carry KST; a spike over a median under 1ms no longer prints a ratio like
+  3619×; next-step hints follow the tool guidance (query_data first,
+  describe_query only for $field or filter columns).
+- Field Guide no longer shows analysis advice as a field's description, and
+  multi-line descriptions no longer break the table (MySQL counters).
+- transaction_summary: an empty SQL or transaction table no longer says it
+  "may be incomplete" or "top 0".
+- PromQL subqueries report the span their points cover (`**Points span**`),
+  which starts before the Period.
+- Downsample notes that clock-aligned first and last buckets can be partial.
+- MySQL Top SQL drops `datname` / `usename` / `client_hostname`, which this API
+  returns as unresolved hashes (same 119 grouped rows as before, 2026-12-11).
+- A cut downsampled result advises a larger limit or bucket instead of
+  downsample again.
+- query_data no longer reports an argument error as "path not found" when its
+  message holds "404" by chance (a time ending in .404Z in the 32-day message;
+  the source of an intermittent test failure). Only the API's "(404)" counts.
+- Downsampled results name the bucket in Grain (`15-minute bucket (downsampled
+  from 5-minute records)`) instead of the raw record interval; describe_query's
+  exceptions line lists both cases ($field, filter columns). When the bucket is
+  no larger than one record (no effect), Grain keeps the record interval.
+- describe_query states each query's own rollup windows from its CATEGORY line;
+  the fixed "{m5} past 1h, {h1} past 3d" text was right for 46 of 311 queries
+  (APM counters switch at 6h, LLM at 2h; 51 queries read only one rollup).
+  query_data's rollup note says when a query only ever reads rollups, and
+  quoted durations ("2h") parse.
+- KST follows the remaining UTC-only times in notes (all rows at one time,
+  anomaly row cap, downsample row cap), through one `kstAt` helper; the
+  downsample description points to describe_query for each query's windows.
+- Rollup detection compares the record interval with the query's own grain
+  (15s active transactions, 5m daily) instead of a fixed 5s, rewrites any
+  grain, and says "raw data" instead of "5-second data"; when the rows cannot
+  show their interval (one timestamp left after the limit), the CATEGORY map
+  and the window give it, so a cut 4-day query no longer reads "5s bucket".
+- `_month` queries read `{h1}` but were labelled "1d bucket": a query that reads
+  only one rollup now takes its grain from that rollup. One CATEGORY parser
+  (`categoryEntries`) serves `categoryWindows` and `expectedSpacing`; it reads
+  single-quoted keys, keeps the last tier past a map without `unlimit`, and
+  `rawWindowOf` gives none for a map that starts with a rollup. Grain accepts
+  seconds ("30-second bucket"). `kstTime` is the one place that shifts to KST.
+- The rollup note and Grain rewrite apply only to time series: a 15s snapshot
+  or 5-minute stat rows no longer read "server rollup". One rule
+  (`isSummaryMetric`) picks Summary columns for both the combined and the
+  per-series summary, so the latter no longer summarises `stime`, `okind` or
+  hashes. `rawWindowOf` uses the same CATEGORY parser.
+- "Filtered on the server" lists `$oid` only when the query uses it; a param
+  the query neither takes nor has as a column gets a `**Not applied**` note
+  (the server ignores it and returns every server's rows).
+- Truncation advice suggests a downsample bucket larger than the records
+  ("15m" for 5-minute rollups, "6h" for hourly) instead of always "1m".
+  A plain GROUP (a project total) no longer makes a query a time series
+  (64 catalog queries with no time column now read as snapshots). PromQL
+  with one point per series is labelled "vector". list_agents points to
+  `$oname` for agents listed without an OID (DB projects). Descriptions of the
+  monthly queries say 1h, the response-time ones no longer say TPS, and the
+  visitor ones no longer say concurrent users.
+- One definition of when to call describe_query (`DESCRIBE_QUERY_CASES` /
+  `DESCRIBE_QUERY_HINT`) for both tool descriptions and every Next hint.
+- Saved-query hints say `whatap_create_promql` only where it is offered;
+  transaction_summary gets a Next hint like error_summary.
+- `tests/output-contract.test.ts` pins the output lines a downstream link
+  builder parses (Period, Window, Grain, truncation phrases, agent OID line).
+- README lists the 12 tools under their real names (it said 8, with the old
+  `describe_mxql` / `query_mxql` names) and adds `whatap_transaction_summary`.
+- `whatap_apm_anomaly`: TPS and errors were always 0 (rows were grouped by an
+  `oid` the TPS and error paths do not return), active TX >8s was always 0
+  (`act8`, not `active_tx_8`), sub-queries read only the first ~200 rows, and
+  the error rate counted tps instead of tps × interval. Latency spikes now need
+  a 1-minute average of at least 3× the median and 1s (medium), instead of one
+  sample over mean + 2σ, which flagged every agent.
+- PromQL: says when a result is one point per series at the window end and how
+  to get a series (`expr[1h:5m]`); shows each series within the row limit
+  instead of its first 20 points; summary covers every point; notes truncation.
+- COMMON PATHS: K8s, container and DB entries pointed at paths the server does
+  not have.
+- `**Rows**: N+` appeared when every row came back and not when the limit cut
+  the result.
+- Summary of a time series with several series (mounts, agents) is per series;
+  one range across them averaged an 89% root disk with a 14% /boot into 50.1%.
+  Identifier columns that arrive as numbers are left out of Summary.
+- A bare path without `mxql/` missed the catalog and returned 0 rows or an error;
+  catalog paths now run their text.
+- Threshold Alerts on downsampled rows use the bucket maximum (`_max`).
+- The query_data description leads the describe_query hint with its condition
+  (only for `$field` queries) and notes that 20 minutes of 5-second rows is 240,
+  over the default limit of 100; the truncation note suggests downsample or a
+  larger limit. describe_query's "not a prerequisite" line names the same `$field`
+  exception and lists finding a query's filterable columns as a reason to call it,
+  The filter note also shows `$oid`. query_data's skip line names the same exception, the description says table
+  times are UTC, `**Rows**: N+` reads "(limit reached, more rows exist)",
+  and the downsample description says from which window the server
+  returns rollups (a bucket at or below that size has no effect).
+
 ## [1.5.3-psh10066-1] - 2026-12-11
 
 Fork release on top of 1.5.3: whatap/whatap-open-mcp PR #23 (the entries below,

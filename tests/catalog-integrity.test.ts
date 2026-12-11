@@ -59,3 +59,18 @@ describe('catalog integrity', () => {
     }
   });
 });
+
+import { onlyRollup } from '../src/utils/downsample.ts';
+import { CATALOG_RAW as RAW_FOR_DESC } from '../src/data/mxql-catalog.ts';
+describe('description intervals', () => {
+  it('match the rollup a query reads (monthly queries said 5m while reading {h1})', () => {
+    const wrong = Object.entries(ENGLISH_DESCRIPTIONS).filter(([k, d]) => {
+      const raw = (RAW_FOR_DESC as Record<string, string>)[`mxql/${k}`];
+      const claim = d.match(/(\d+[smh]) interval/)?.[1];
+      const only = raw ? onlyRollup(raw) : undefined;
+      const real = only === 'm5' ? '5m' : only === 'h1' ? '1h' : undefined;
+      return claim && real && claim !== real;
+    });
+    expect(wrong).toEqual([]);
+  });
+});

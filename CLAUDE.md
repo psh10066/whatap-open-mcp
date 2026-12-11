@@ -1,6 +1,20 @@
 # whatap-mcp — Claude Code Context
 
-MCP server bridging AI assistants to WhaTap monitoring. 11 tools (3 project + 3 data + 2 mesh + 1 errors + 1 install + 1 promql), MXQL catalog (815 entries) + PromQL/OpenMetrics support, semantic result classification, live-tested.
+MCP server bridging AI assistants to WhaTap monitoring. 12 tools (3 project + 3 data + 2 mesh + 1 errors + 1 transactions + 1 install + 1 promql), MXQL catalog (815 entries) + PromQL/OpenMetrics support, semantic result classification, live-tested.
+
+## When you change something: change every place that states it
+
+The same concept is often written in several places (tool descriptions, output notes, "Next" hints,
+README, tests). Before editing, grep for the concept and its old wording and change them together;
+then try the new wording on other cases (another query family, a boundary value).
+
+| Concept | Places |
+|---|---|
+| When to call describe_query | `src/utils/descriptions.ts` `DESCRIBE_QUERY_CASES` / `DESCRIBE_QUERY_HINT` (single source) |
+| KST next to UTC | `src/utils/format.ts` `kstTime` / `kstRange` / `kstAt` (use these, do not rebuild the string) |
+| Rollup windows and record interval | `src/utils/downsample.ts` `categoryEntries` (the CATEGORY map parser; `onlyRollup` reads the single-category form `CATEGORY x{m5}`) / `categoryWindows` / `expectedSpacing` / `onlyRollup` / `rawWindowOf` / `recordSpacing` / `spacingLabel`, the catalog grain in `src/utils/semantic.ts` (`timeBucket`), Grain and rollup note in `src/tools/yard.ts`, the downsample param description, the "N interval" in `src/utils/descriptions.ts` (checked against the CATEGORY by `tests/catalog-integrity.test.ts`) |
+| Lines other programs parse (Period, Window, Grain, truncation phrases, Filtered on the server, agent OID line, table time cells) | `tests/output-contract.test.ts`; changing them breaks downstream link builders |
+| Tool list | `src/tools/*.ts` registrations, `tests/tool-registration.test.ts`, README tool table, this file's first line |
 
 ## Commands
 

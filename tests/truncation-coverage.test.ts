@@ -105,12 +105,14 @@ describe('whatap_query_data: following the hint continues the window', () => {
   it('the suggested stime goes out on the next call', async () => {
     const server = new McpServer({ name: 'test', version: '0.0.0' });
     const sent: { stime: number; etime: number; limit?: number }[] = [];
+    const run = async (_p: number, q: { stime: number; etime: number; limit?: number }) => {
+      sent.push({ stime: q.stime, etime: q.etime, limit: q.limit });
+      return rows(q.limit ?? 100, q.stime);
+    };
+    // v2/app/tps_oid is in the catalog, so it runs as text (bare paths resolve to mxql/…)
     const client = {
-      executeMxqlPath: async (_p: number, q: { stime: number; etime: number; limit?: number }) => {
-        sent.push({ stime: q.stime, etime: q.etime, limit: q.limit });
-        return rows(q.limit ?? 100, q.stime);
-      },
-      executeMxqlText: async () => [],
+      executeMxqlPath: run,
+      executeMxqlText: run,
       executePromql: async () => [],
       resolveOids: async () => new Map(),
     } as unknown as WhatapApiClient;

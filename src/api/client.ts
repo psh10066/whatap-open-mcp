@@ -199,7 +199,8 @@ export class WhatapApiClient {
 
   async executeMxqlText(
     pcode: number,
-    params: MxqlTextParams
+    params: MxqlTextParams,
+    opts: { timeoutMs?: number } = {}
   ): Promise<MxqlResult> {
     const token = await this.getProjectToken(pcode);
     // Ensure pageKey is set, and key `param` the way the server substitutes it
@@ -216,6 +217,7 @@ export class WhatapApiClient {
         method: "POST",
         body: JSON.stringify(payload),
         headers: { "Content-Type": "application/json" },
+        ...(opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {}),
       }
     );
     const data = await res.json();
@@ -397,7 +399,7 @@ export class WhatapApiClient {
         "x-whatap-pcode": String(pcode),
         ...init?.headers,
       },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+      signal: init?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT),
     });
 
     if (!res.ok) {

@@ -92,7 +92,7 @@ describe('last-seen column', () => {
   it('names the 5-minute unit under a day and the hour from a day on', () => {
     expect(isHourlyWindow(NOW - HOUR, NOW)).toBe(false);
     expect(isHourlyWindow(NOW - 24 * HOUR, NOW)).toBe(true);
-    expect(lastSeenColumn(false).header).toBe('Last 5 min');
-    expect(lastSeenColumn(true).header).toBe('Last hour');
+    expect(lastSeenColumn(false).header).toBe('Last 5 min (UTC)');
+    expect(lastSeenColumn(true).header).toBe('Last hour (UTC)');
   });
 });

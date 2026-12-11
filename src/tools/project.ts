@@ -77,17 +77,19 @@ export function registerProjectTools(
   server.tool(
     "whatap_list_agents",
     "List servers, app instances, or DB instances in a project. " +
-      "Returns agent name (oname), status (active/inactive), and IP. The agents API does not return OIDs: " +
-      "for a server OID, query v2/sys/server_base and read its _id_ column. " +
-      "Only call this when the user asks about agents/instances. " +
+      "Returns agent name (oname), status (active/inactive), IP, and the OID of server and APM agents that " +
+      "reported in the last few minutes. Call it to turn a server or agent name into the $oid filter of " +
+      "whatap_query_data (e.g. a question about one server by name), or when the user asks about agents. " +
       "Do NOT call as a prerequisite before data queries — it is not needed.",
     { projectCode: z.number().describe(PARAM_PROJECT_CODE) },
     async ({ projectCode }) => {
       try {
         const agents = await client.getAgents(projectCode);
-        const text = formatAgentList(
-          agents as unknown as Array<Record<string, unknown>>
+        const oids = await recentOids(client, projectCode);
+        const list = (agents as unknown as Array<Record<string, unknown>>).map((a) =>
+          a.oid == null && oids.has(String(a.oname)) ? { ...a, oid: oids.get(String(a.oname)) } : a
         );
+        const text = formatAgentList(list);
         return {
           content: [
             { type: "text" as const, text: appendNextSteps(text, "whatap_list_agents") },
@@ -102,4 +104,32 @@ export function registerProjectTools(
     }
   );
 
+}
+
+/**
+ * oname → oid from the last few minutes of metrics. The agents API returns
+ * only oname, active and host_ip (checked 2026-12-11), so without this a
+ * question about one server by name had to scan every server's rows.
+ * Server projects read v2/sys/server_base (_name_, _id_ = oid), APM projects
+ * v2/app/act_tx/act_tx_oid (oname, oid). Other products, or a failure, give
+ * an empty map: the list still shows names.
+ */
+async function recentOids(client: WhatapApiClient, pcode: number): Promise<Map<string, unknown>> {
+  const out = new Map<string, unknown>();
+  try {
+    const info = await client.getProjectInfo(pcode);
+    const type = String(info.productType ?? "").toUpperCase();
+    const mql = type === "SMS" || type === "INFRA" ? "/v2/sys/server_base" : type === "APM" ? "/v2/app/act_tx/act_tx_oid" : null;
+    if (!mql) return out;
+    const etime = Date.now();
+    const rows = await client.executeMxqlPath(pcode, { stime: etime - 5 * 60_000, etime, mql, limit: 5000 });
+    for (const r of rows as Array<Record<string, unknown>>) {
+      const name = r["_name_"] ?? r["oname"];
+      const oid = mql === "/v2/sys/server_base" ? r["_id_"] : r["oid"];
+      if (name != null && oid != null && !out.has(String(name))) out.set(String(name), oid);
+    }
+  } catch {
+    // Names alone are still useful
+  }
+  return out;
 }

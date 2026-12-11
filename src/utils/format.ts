@@ -15,6 +15,14 @@ export interface FormatOptions {
   };
   semantics?: ResultSemantics;
   fieldGuide?: { category: string };
+  /** Lines shown under the Period line, e.g. how the rows were reshaped. */
+  notes?: string[];
+  /** Rows are downsample buckets: a cut result needs a larger limit or bucket, not downsample again. */
+  downsampled?: boolean;
+  /** Interval of the records the server returned (5s raw, 5m or 1h rollups), to suggest a bucket that has an effect. */
+  recordMs?: number;
+  /** Table size cap in characters; Infinity for programs that parse the whole table. */
+  maxTableChars?: number;
 }
 
 /**
@@ -101,6 +109,7 @@ export function formatMxqlResponse(
         formatSemanticHeader(semantics, {
           displayed: limited.length,
           total: dataRows.length,
+          truncated,
         })
       );
     }
@@ -108,11 +117,12 @@ export function formatMxqlResponse(
     // Period
     if (queryMeta) {
       lines.push(
-        `**Period**: ${fmtTime(queryMeta.stime)} → ${fmtTime(queryMeta.etime)}`
+        `**Period**: ${fmtTime(queryMeta.stime)} → ${fmtTime(queryMeta.etime)}${kstRange(queryMeta.stime, queryMeta.etime)}`
       );
     }
 
     if (semantics || queryMeta) lines.push("");
+    if (options.notes?.length) lines.push(...options.notes, "");
 
     // Where a truncated result stops. The server fills from stime and stops at
     // the limit (measured 2026-10-11), so "may be truncated" alone reads as a
@@ -127,7 +137,7 @@ export function formatMxqlResponse(
       // limit, so continuing from it would return the same rows again.
       lines.push(
         `> **Truncated at limit ${maxRows.toLocaleString("en-US")}.** ` +
-          `All returned rows are at ${fmtTime(coverage.last)}, and even that time is cut: ` +
+          `All returned rows are at ${fmtTime(coverage.last)}${kstAt(coverage.last)}, and even that time is cut: ` +
           `it has more rows than the limit. Nothing after it was returned. ` +
           `Do not treat this as the whole Period. Calling again from the same stime returns ` +
           `the same rows; raise limit well above ${maxRows.toLocaleString("en-US")}, or narrow the query.`,
@@ -136,10 +146,13 @@ export function formatMxqlResponse(
     } else if (coverage) {
       lines.push(
         `> **Truncated at limit ${maxRows.toLocaleString("en-US")}.** ` +
-          `Returned rows span ${fmtTime(coverage.first)} → ${fmtTime(coverage.last)}; ` +
+          `Returned rows span ${fmtTime(coverage.first)} → ${fmtTime(coverage.last)}${kstRange(coverage.first, coverage.last)}; ` +
           `nothing after ${fmtTime(coverage.last)} was returned, and rows at that time may be partial. ` +
           `Do not treat this as the whole Period. To continue, call again with ` +
-          `stime="${isoTime(coverage.last)}" (same etime) and drop rows already seen.`,
+          `stime="${isoTime(coverage.last)}"${kstAt(coverage.last)} (same etime) and drop rows already seen. ` +
+          (options.downsampled
+            ? `For the whole window in one call, raise limit (rows here are buckets) or use a larger downsample bucket.`
+            : `For the whole window in one call, use downsample (e.g. "${bucketAbove(options.recordMs)}") or a larger limit.`),
         ""
       );
     }
@@ -160,7 +173,7 @@ export function formatMxqlResponse(
     }
 
     // Data table
-    lines.push(formatTable(limited, headerTypes));
+    lines.push(formatTable(limited, headerTypes, options.maxTableChars));
 
     // Explain the entity columns, but only the ones the table actually shows
     const entityNote = entityColumnNote(limited, resolveColumns(limited));
@@ -209,9 +222,14 @@ export function formatMxqlResponse(
         const values = limited
           .map((r) => r[col])
           .filter((v): v is number => typeof v === "number");
+        // Downsampled rows: the true maximum is in <col>_max, not in the bucket averages,
+        // so the alert names the same peak as the console link label (2026-12-11)
+        const peaks = limited
+          .map((r) => r[`${col}_max`])
+          .filter((v): v is number => typeof v === "number");
         if (values.length >= 2 && new Set(values).size > 1) {
           fieldStats[col] = {
-            max: Math.max(...values),
+            max: Math.max(...(peaks.length ? peaks : values)),
             avg: values.reduce((a, b) => a + b, 0) / values.length,
           };
         }
@@ -229,7 +247,7 @@ export function formatMxqlResponse(
   } else if (data && typeof data === "object") {
     if (queryMeta) {
       lines.push(
-        `**Period**: ${fmtTime(queryMeta.stime)} → ${fmtTime(queryMeta.etime)}`,
+        `**Period**: ${fmtTime(queryMeta.stime)} → ${fmtTime(queryMeta.etime)}${kstRange(queryMeta.stime, queryMeta.etime)}`,
         ""
       );
     }
@@ -303,6 +321,16 @@ const ENTITY_COLS: string[] = ["_name_", "_id_"];
 
 /** Columns that are identifiers or bookkeeping, never metrics to summarize. */
 const NON_METRIC_COLS = new Set([...TABLE_HIDDEN_COLS, ...ENTITY_COLS]);
+
+const SUMMARY_SKIP_COLS = new Set(["time", "oid", "pcode", "stime", "etime", "samples"]);
+// Identifiers that arrive as numbers (hashes of SQL, DB, user, host) are not
+// metrics; their min/avg read as values (Top SQL summarised query_hash, 2026-12-11)
+const ID_LIKE = /(^|_)hash$|Hash$|^(okind|onode|datname|usename|client_hostname)$/;
+
+/** Whether a column is a metric for Summary. One rule for the combined and the per-series summary. */
+function isSummaryMetric(col: string): boolean {
+  return !NON_METRIC_COLS.has(col) && !SUMMARY_SKIP_COLS.has(col) && !ID_LIKE.test(col);
+}
 
 
 
@@ -410,7 +438,8 @@ function resolveColumns(rows: Record<string, unknown>[]): string[] {
 
 function formatTable(
   rows: Record<string, unknown>[],
-  headerTypes: Record<string, string> = {}
+  headerTypes: Record<string, string> = {},
+  maxChars: number = MAX_TABLE_CHARS
 ): string {
   if (rows.length === 0) return "";
 
@@ -425,14 +454,23 @@ function formatTable(
   // Build markdown table
   const header = `| ${displayColumns.join(" | ")} |`;
   const sep = `| ${columns.map(() => "---").join(" | ")} |`;
-  const body = rows
-    .map(
-      (row) =>
-        `| ${columns.map((c) => formatValue(row[c], c)).join(" | ")} |`
-    )
-    .join("\n");
-
-  return [header, sep, body].join("\n");
+  const out = [header, sep];
+  let size = header.length + sep.length;
+  for (let i = 0; i < rows.length; i++) {
+    const line = `| ${columns.map((c) => formatValue(rows[i][c], c)).join(" | ")} |`;
+    if (size + line.length > maxChars && i > 0) {
+      out.push(
+        "",
+        `> **Display cut at ${i.toLocaleString("en-US")} of ${rows.length.toLocaleString("en-US")} rows**: the table passed ` +
+          `${maxChars.toLocaleString("en-US")} characters. Use downsample, a shorter window, $oid, ` +
+          "or whatap_transaction_summary / whatap_error_summary for rankings."
+      );
+      break;
+    }
+    out.push(line);
+    size += line.length + 1;
+  }
+  return out.join("\n");
 }
 
 function formatObject(obj: Record<string, unknown>): string {
@@ -451,7 +489,18 @@ function formatValue(v: unknown, field?: string): string {
     return Number.isInteger(v) ? String(v) : v.toFixed(2);
   }
   if (typeof v === "object") return JSON.stringify(v);
-  return String(v);
+  return cellText(String(v));
+}
+
+/** Longest string cell. SQL text ran to thousands of characters per row. */
+export const MAX_CELL_CHARS = 300;
+/** Table text past this is cut at a row boundary (100 SQL rows were 186 KB). */
+export const MAX_TABLE_CHARS = 60_000;
+
+/** One line, no column breaks, bounded length. */
+function cellText(s: string): string {
+  const t = s.replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
+  return t.length > MAX_CELL_CHARS ? `${t.slice(0, MAX_CELL_CHARS - 1)}…` : t;
 }
 
 /**
@@ -482,6 +531,32 @@ function fmtTime(ms: number): string {
   return new Date(ms).toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
 
+const BUCKETS: Array<[string, number]> = [["1m", 60_000], ["15m", 900_000], ["1h", 3_600_000], ["6h", 21_600_000], ["1d", 86_400_000]];
+
+/** A downsample bucket larger than the record interval: "1m" for 5s rows, "15m" for 5-minute rollups, "6h" for hourly ones. */
+function bucketAbove(recordMs: number | undefined): string {
+  return (BUCKETS.find(([, ms]) => ms > (recordMs ?? 5_000)) ?? BUCKETS[BUCKETS.length - 1])[0];
+}
+
+/** One time in KST, " (KST 2026-12-11 06:11:05)", to follow a UTC time. */
+export function kstAt(ms: number): string {
+  return kstRange(ms, ms).replace(/ → .*\)$/, ")");
+}
+
+/**
+ * The window again in KST, after the UTC one. Table times stay UTC (a fixed
+ * +9h); this gives readers in Korea the anchor without converting. Appended,
+ * so parsers of "… UTC → … UTC" still match.
+ */
+export function kstRange(stime: number, etime: number): string {
+  return ` (KST ${kstTime(stime)} → ${kstTime(etime)})`;
+}
+
+/** "2026-12-11 06:11:05", the time in KST. The one place that shifts to KST. */
+export function kstTime(ms: number): string {
+  return new Date(ms + 9 * 3_600_000).toISOString().replace("T", " ").slice(0, 19);
+}
+
 function fmtNum(n: number): string {
   if (Number.isInteger(n)) return String(n);
   return n.toFixed(1);
@@ -493,9 +568,9 @@ function computeSummaryStats(
   rowCounts?: { displayed: number; total: number }
 ): string | null {
   if (rows.length < 3) return null;
+  const perSeries = seriesSummary(rows, headerTypes, rowCounts);
+  if (perSeries) return perSeries;
 
-  const META_COLS = NON_METRIC_COLS;
-  const SKIP_COLS = new Set(["time", "oid", "pcode"]);
 
   // Collect all columns
   const allCols = new Set<string>();
@@ -510,7 +585,7 @@ function computeSummaryStats(
   const numericCols: string[] = [];
 
   for (const col of allCols) {
-    if (META_COLS.has(col) || SKIP_COLS.has(col)) continue;
+    if (!isSummaryMetric(col)) continue;
     if (headerTypes[col]) {
       typedCols.push(col);
     } else {
@@ -518,22 +593,26 @@ function computeSummaryStats(
     }
   }
 
-  const candidates = [...typedCols, ...numericCols];
+  // Downsampled rows: <m>_min / <m>_max give <m>'s range instead of taking summary slots of their own
+  // (cpu_min and cpu_max pushed memory_pused_max out of the 5, 2026-12-11).
+  const ranged = (c: string) => /_(min|max)$/.test(c) && allCols.has(c.replace(/_(min|max)$/, ""));
+  const candidates = [...typedCols, ...numericCols].filter((c) => !ranged(c));
   const parts: string[] = [];
+  const nums = (col: string) => rows.map((r) => r[col]).filter((v): v is number => typeof v === "number");
 
   for (const col of candidates) {
     if (parts.length >= 5) break;
 
-    const values = rows
-      .map((r) => r[col])
-      .filter((v): v is number => typeof v === "number");
+    const values = nums(col);
 
     if (values.length < 2) continue;
     // Skip ID-like columns (all same value)
     if (new Set(values).size === 1) continue;
 
-    const min = Math.min(...values);
-    const max = Math.max(...values);
+    const lo = nums(`${col}_min`);
+    const hi = nums(`${col}_max`);
+    const min = Math.min(...values, ...lo);
+    const max = Math.max(...values, ...hi);
     const avg = values.reduce((a, b) => a + b, 0) / values.length;
 
     const suffix = UNIT_SUFFIX[headerTypes[col]] ?? "";
@@ -550,4 +629,63 @@ function computeSummaryStats(
       ? `${rowCounts.displayed} of ${rowCounts.total} rows, sample only`
       : `${rows.length} rows`;
   return `**Summary** (${label}): ${parts.join(" | ")}`;
+}
+
+/**
+ * Summary per series for time series with several series (mounts of one
+ * server, agents, …). One range across them mixed e.g. a 89% root disk with a
+ * 14% /boot into "avg 50.1%" (2026-12-11). Null when the rows have no time
+ * column or a single series; the caller then summarises all rows together.
+ * For downsampled rows the range comes from <metric>_min / <metric>_max.
+ */
+function seriesSummary(
+  rows: Record<string, unknown>[],
+  headerTypes: Record<string, string>,
+  rowCounts?: { displayed: number; total: number }
+): string | null {
+  if (!rows.some((r) => typeof r["time"] === "number")) return null;
+  const keyOf = (r: Record<string, unknown>) => r["_id_"] ?? r["oid"] ?? r["oname"] ?? r["_name_"];
+  const groups = new Map<string, Record<string, unknown>[]>();
+  for (const r of rows) {
+    const k = keyOf(r);
+    if (k == null) return null;
+    (groups.get(String(k)) ?? groups.set(String(k), []).get(String(k))!).push(r);
+  }
+  if (groups.size < 2) return null;
+
+  const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))].filter(
+    (c) => isSummaryMetric(c) && !/_(min|max)$/.test(c) && rows.some((r) => typeof r[c] === "number")
+  );
+  if (cols.length === 0) return null;
+  const nums = (rs: Record<string, unknown>[], c: string) =>
+    rs.map((r) => r[c]).filter((v): v is number => typeof v === "number");
+
+  const MAX_SERIES = 10;
+  const parts: string[] = [];
+  for (const col of cols.slice(0, 2)) {
+    const suffix = UNIT_SUFFIX[headerTypes[col]] ?? "";
+    const u = suffix ? ` ${suffix}` : "";
+    const stats = [...groups.entries()].map(([, rs]) => {
+      const v = nums(rs, col);
+      const lo = nums(rs, `${col}_min`);
+      const hi = nums(rs, `${col}_max`);
+      return {
+        name: String(rs[0]["_name_"] ?? rs[0]["oname"] ?? keyOf(rs[0])),
+        min: Math.min(...(lo.length ? lo : v)),
+        max: Math.max(...(hi.length ? hi : v)),
+        avg: v.length ? v.reduce((a, b) => a + b, 0) / v.length : NaN,
+      };
+    }).filter((s) => Number.isFinite(s.avg));
+    stats.sort((a, b) => b.max - a.max);
+    const shown = stats.slice(0, MAX_SERIES).map(
+      (s) => `${s.name} ${fmtNum(s.min)}–${fmtNum(s.max)}${u} (avg ${fmtNum(s.avg)}${u})`
+    );
+    const more = stats.length > MAX_SERIES ? `; ${stats.length - MAX_SERIES} more series` : "";
+    parts.push(`**${col}** by series: ${shown.join("; ")}${more}`);
+  }
+  const label =
+    rowCounts && rowCounts.displayed < rowCounts.total
+      ? `${rowCounts.displayed} of ${rowCounts.total} rows, sample only`
+      : `${rows.length} rows`;
+  return `**Summary** (${label}, ${groups.size} series, highest max first): ${parts.join(" | ")}`;
 }

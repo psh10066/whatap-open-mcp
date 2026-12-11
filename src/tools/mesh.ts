@@ -21,6 +21,8 @@ import {
   extractServerError,
 } from "../utils/response.js";
 import { MXQL_PAGE_KEY } from "../api/client.js";
+import { MAX_LIMIT } from "../api/limits.js";
+import { kstAt, kstRange } from "../utils/format.js";
 
 // ─── Helpers ───────────────────────────────────────────────────
 
@@ -101,6 +103,33 @@ const ERROR_RATE_THRESHOLD: Record<string, number> = {
   high: 0.02,
 };
 
+// Latency spike: the 1-minute average peaks at this many times the median
+// response time and at least the floor. Picked on 2026-12-11 data (50 agents,
+// one hour): max > mean + 2σ flagged all 50, because one 5-second sample in
+// 720 is almost always that far out; this flagged the 6 that ran for seconds.
+const SPIKE_RATIO: Record<string, number> = { low: 4, medium: 3, high: 2 };
+const SPIKE_FLOOR_MS: Record<string, number> = { low: 2000, medium: 1000, high: 500 };
+
+/** Sampling interval of a series: the smallest gap between rows (5s raw, 5m rollup). */
+function interval(rows: Record<string, unknown>[]): number {
+  const t = rows.map((r) => num(r, "time")).filter((x) => x > 0).sort((a, b) => a - b);
+  let gap = Infinity;
+  for (let i = 1; i < t.length; i++) if (t[i] > t[i - 1]) gap = Math.min(gap, t[i] - t[i - 1]);
+  return Number.isFinite(gap) ? gap : 5000;
+}
+
+/** Highest moving average over `w` consecutive values, and the index it starts at. */
+function peakWindow(values: number[], w: number): { peak: number; at: number } {
+  let best = { peak: -Infinity, at: 0 };
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i];
+    if (i >= w) sum -= values[i - w];
+    if (i >= w - 1 && sum / w > best.peak) best = { peak: sum / w, at: i - w + 1 };
+  }
+  return best;
+}
+
 const ACTIVE_TX_8_THRESHOLD: Record<string, number> = {
   low: 20,
   medium: 10,
@@ -128,7 +157,7 @@ interface AgentSummary {
   totalScore: number;
 }
 
-function analyzeApmAnomalies(
+export function analyzeApmAnomalies(
   tpsRows: Record<string, unknown>[],
   respRows: Record<string, unknown>[],
   errRows: Record<string, unknown>[],
@@ -139,8 +168,11 @@ function analyzeApmAnomalies(
   const errThreshold = ERROR_RATE_THRESHOLD[sensitivity] ?? 0.05;
   const actTxThreshold = ACTIVE_TX_8_THRESHOLD[sensitivity] ?? 10;
 
-  // Group all datasets by oid
-  const oidKey = (r: Record<string, unknown>) => String(r["oid"] ?? "unknown");
+  // Group all datasets by agent name. tps_oid and tx_error_oid rows carry no
+  // oid (only _id_ = "<pcode>_<oname>" and _name_), and _id_ differs in form
+  // between paths, so the name is the only key all four share (2026-12-11).
+  const oidKey = (r: Record<string, unknown>) =>
+    String(r["_name_"] ?? r["oname"] ?? r["oid"] ?? "unknown");
   const tpsByOid = groupBy(tpsRows, oidKey);
   const respByOid = groupBy(respRows, oidKey);
   const errByOid = groupBy(errRows, oidKey);
@@ -164,16 +196,17 @@ function analyzeApmAnomalies(
     const err = errByOid.get(oid) ?? [];
     const actTx = actTxByOid.get(oid) ?? [];
 
-    // Resolve oname from any available dataset
-    const oname =
-      str(tps[0] ?? resp[0] ?? err[0] ?? actTx[0] ?? {}, "oname") || oid;
+    // The key is the name; the numeric oid comes from rows that have one
+    const oname = oid;
+    const realOid = [...resp, ...actTx, ...tps, ...err].map((r) => str(r, "oid")).find((v) => v !== "") || "-";
 
     // TPS stats
     const tpsValues = tps.map((r) => num(r, "tps"));
     const tpsStats = computeStats(tpsValues);
 
-    // Response time stats
-    const respValues = resp.map((r) => num(r, "resp_time"));
+    // Response time stats, in time order for the moving average
+    const respSorted = [...resp].sort((a, b) => num(a, "time") - num(b, "time"));
+    const respValues = respSorted.map((r) => num(r, "resp_time"));
     const respStats = computeStats(respValues);
 
     // Error totals
@@ -181,28 +214,34 @@ function analyzeApmAnomalies(
     const totalErrors = errValues.reduce((a, b) => a + b, 0);
 
     // Active TX > 8s
-    const activeTx8Values = actTx.map((r) => num(r, "active_tx_8"));
+    // act_tx_oid names the >8s tier "act8" (2026-12-11); older rows used active_tx_8
+    const activeTx8Values = actTx.map((r) => num(r, "act8" in r ? "act8" : "active_tx_8"));
     const maxActiveTx8 =
       activeTx8Values.length > 0 ? Math.max(...activeTx8Values) : 0;
 
     // Detect anomalies
     const anomalies: AnomalyFlag[] = [];
 
-    // Latency spike
-    if (
-      respStats.stddev > 0 &&
-      respStats.max > respStats.mean + factor * respStats.stddev
-    ) {
-      const sigma = (respStats.max - respStats.mean) / respStats.stddev;
-      anomalies.push({
-        type: "Latency spike",
-        description: `peak ${fmtMs(respStats.max)} (avg ${fmtMs(respStats.mean)}, +${sigma.toFixed(1)}σ)`,
-        score: sigma,
-      });
+    // Latency spike: a sustained minute, not one sample (see SPIKE_RATIO)
+    if (respValues.length > 0) {
+      const w = Math.max(1, Math.round(60_000 / interval(respSorted)));
+      const { peak, at } = peakWindow(respValues, Math.min(w, respValues.length));
+      const median = [...respValues].sort((a, b) => a - b)[Math.floor(respValues.length / 2)];
+      const ratio = SPIKE_RATIO[sensitivity] ?? 3;
+      if (peak >= (SPIKE_FLOOR_MS[sensitivity] ?? 1000) && peak > ratio * Math.max(median, 1)) {
+        const t = num(respSorted[at], "time");
+        const when = new Date(t).toISOString().replace(".000Z", "Z") + kstAt(t);
+        anomalies.push({
+          type: "Latency spike",
+          description: `1-min average ${fmtMs(peak)} from ${when} (${median < 1 ? "median under 1ms" : `median ${fmtMs(median)}, ${(peak / median).toFixed(1)}×`}; max sample ${fmtMs(respStats.max)})`,
+          score: peak / Math.max(median, 1),
+        });
+      }
     }
 
-    // Error surge
-    const expectedTxCount = tpsValues.reduce((a, b) => a + b, 0);
+    // Error surge. tps is per second over each row's interval, so the
+    // transactions in a row are tps × interval (5s rows: tps × 5).
+    const expectedTxCount = tpsValues.reduce((a, b) => a + b, 0) * (interval(tps) / 1000);
     const errorRate = expectedTxCount > 0 ? totalErrors / expectedTxCount : 0;
     if (totalErrors > 0 && errorRate > errThreshold) {
       anomalies.push({
@@ -228,7 +267,7 @@ function analyzeApmAnomalies(
         const sigma = (tpsStats.mean - latest) / tpsStats.stddev;
         anomalies.push({
           type: "TPS drop",
-          description: `current ${latest.toFixed(1)} TPS (avg ${tpsStats.mean.toFixed(1)} TPS)`,
+          description: `${latest.toFixed(1)} TPS at the window end (avg ${tpsStats.mean.toFixed(1)} TPS)`,
           score: sigma,
         });
       }
@@ -237,7 +276,7 @@ function analyzeApmAnomalies(
     const totalScore = anomalies.reduce((a, f) => a + f.score, 0);
 
     summaries.push({
-      oid,
+      oid: realOid,
       oname,
       tpsAvg: tpsStats.mean,
       tpsMax: tpsStats.max,
@@ -354,7 +393,9 @@ export function registerMeshTools(
           stime: stimeArg,
           etime: etimeArg,
         });
-        const base = { stime, etime, limit: 200 };
+        // 5-second rows: an hour of 50 agents is ~36,000 rows per sub-query.
+        // The old limit of 200 analysed the first few seconds of the window.
+        const base = { stime, etime, limit: MAX_LIMIT };
 
         // Execute 4 MXQL path queries in parallel. allSettled, not all: one
         // failing sub-query must not discard the three that succeeded.
@@ -404,6 +445,16 @@ export function registerMeshTools(
         const errRows = cleanMxqlRows(errData);
         const actTxRows = cleanMxqlRows(actTxData);
 
+        // The server fills from stime; a sub-query at the cap stops early.
+        [tpsRows, respRows, errRows].forEach((rows, i) => {
+          if (rows.length < MAX_LIMIT) return;
+          const last = Math.max(...rows.map((r) => num(r, "time")));
+          subQueryNotes.push(
+            `\`${SUB_QUERIES[i]}\` hit the ${MAX_LIMIT.toLocaleString("en-US")}-row cap and covers only up to ` +
+              `${new Date(last).toISOString()}${kstAt(last)}; shorten the window for the rest`
+          );
+        });
+
         const totalRows =
           tpsRows.length + respRows.length + errRows.length + actTxRows.length;
 
@@ -444,17 +495,17 @@ export function registerMeshTools(
         const lines: string[] = [
           `## APM Anomaly Detection — Project ${projectCode}`,
           "",
-          `**Period**: ${absolute ? windowLabel : `last ${timeRange}`} | **Sensitivity**: ${sensitivity} | **Agents analyzed**: ${summaries.length}`,
+          `**Period**: ${absolute ? windowLabel : `last ${timeRange}`}${kstRange(stime, etime)} | **Sensitivity**: ${sensitivity} | **Agents analyzed**: ${summaries.length}`,
           "",
         ];
 
         // A partial result must never read as a complete one.
         if (subQueryNotes.length > 0) {
           lines.push(
-            `> **Partial result — ${subQueryNotes.length} of ${SUB_QUERIES.length} sub-queries did not return data:**`,
+            `> **Partial result — ${subQueryNotes.length} sub-query note(s):**`,
             ...subQueryNotes.map((n) => `> - ${n}`),
             ">",
-            "> Metrics from the failed sub-queries are missing below; absent values are not measurements.",
+            "> Metrics from failed or capped sub-queries are missing or partial below; absent values are not measurements.",
             ""
           );
         }
@@ -582,7 +633,7 @@ export function registerMeshTools(
                   "- The project may not have an NPM agent installed.\n" +
                   "- No network traffic may have been captured in this window.\n\n" +
                   `Executed (server-expanded path): \`${TOPOLOGY_MQL}\` | ` +
-                  `window ${stime} → ${etime}\n\n` +
+                  `window ${new Date(stime).toISOString()} → ${new Date(etime).toISOString()}${kstRange(stime, etime)}\n\n` +
                   "**To narrow it down:**\n" +
                   `- Verify project type: \`whatap_project_info(projectCode=${projectCode})\`\n` +
                   `- Check data availability: \`whatap_data_availability(projectCode=${projectCode})\`\n` +
@@ -599,7 +650,7 @@ export function registerMeshTools(
         const lines: string[] = [
           `## Service Topology — Project ${projectCode}`,
           "",
-          `**Period**: ${absolute ? windowLabel : `last ${timeRange}`} | **Services**: ${serviceNames.size} | **Connections**: ${edges.length} | **Total Calls**: ${totalCalls.toLocaleString()}`,
+          `**Period**: ${absolute ? windowLabel : `last ${timeRange}`}${kstRange(stime, etime)} | **Services**: ${serviceNames.size} | **Connections**: ${edges.length} | **Total Calls**: ${totalCalls.toLocaleString()}`,
           "",
         ];
 

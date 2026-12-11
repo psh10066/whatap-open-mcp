@@ -1,3 +1,4 @@
+import { kstRange } from "./format.js";
 // src/utils/format-promql.ts
 // Formatter for PromQL/OpenMetrics results.
 // Groups rows by label set and presents as labeled time series.
@@ -76,22 +77,55 @@ export function formatPromqlResponse(
     groups.get(key)!.push(row);
   }
 
-  const resultType = hasTime && groups.size > 0 ? "matrix" : hasValue ? "vector" : "scalar";
+  // One point per series is an instant vector, not a matrix (a plain query is evaluated at the window end)
+  const onePointEach = [...groups.values()].every((r) => r.length <= 1);
+  const resultType = hasTime && groups.size > 0 && !onePointEach ? "matrix" : hasValue ? "vector" : "scalar";
 
   // Header
   lines.push(
-    `**Result**: ${resultType} | **Series**: ${groups.size} | **Rows**: ${dataRows.length}${dataRows.length >= maxRows ? "+" : ""}`
+    `**Result**: ${resultType} | **Series**: ${groups.size} | **Rows**: ${dataRows.length}${dataRows.length >= maxRows ? "+ (limit reached, more rows exist)" : ""}`
   );
   if (queryMeta) {
     lines.push(
-      `**Period**: ${fmtTime(queryMeta.stime)} → ${fmtTime(queryMeta.etime)}`
+      `**Period**: ${fmtTime(queryMeta.stime)} → ${fmtTime(queryMeta.etime)}${kstRange(queryMeta.stime, queryMeta.etime)}`
+    );
+  }
+  // Measured 2026-12-11: OPENMX evaluates the expression once, at etime, so a
+  // plain query over an hour returns one point per series. Say so, or the last
+  // value reads as the whole window.
+  // A subquery (expr[1h:10m]) returns points before stime: its range, not timeRange, sets the span.
+  const times = dataRows.map((r) => r.time).filter((t): t is number => typeof t === "number");
+  const first = times.length ? Math.min(...times) : NaN;
+  if (queryMeta && first < queryMeta.stime - 1000) {
+    const last = Math.max(...times);
+    lines.push(
+      `**Points span**: ${fmtTime(first)} → ${fmtTime(last)}${kstRange(first, last)} (set by the subquery range; the window only sets its end)`
+    );
+  }
+  if (queryMeta && onePointEach && queryMeta.etime - queryMeta.stime > 60_000) {
+    lines.push(
+      "",
+      "> **One point per series: the value at the window end**, not a series over the window. " +
+        "For a series, wrap the query as a subquery, e.g. `(<query>)[1h:5m]`."
+    );
+  }
+  if (dataRows.length >= maxRows) {
+    lines.push(
+      "",
+      `> **Truncated at limit ${maxRows.toLocaleString("en-US")} rows.** Series or points past it are missing; raise limit or aggregate (sum by ...).`
     );
   }
   lines.push("");
 
-  // Render each series
+  // Render each series. Points per series share the row limit (at least 20):
+  // a fixed 20 cut a 1-minute series over an hour to its first 20 minutes.
   let seriesIdx = 0;
-  const allValues: number[] = [];
+  const perSeries = Math.max(20, Math.floor(maxRows / Math.max(1, Math.min(groups.size, maxSeries))));
+  // Summary covers every returned point, not only the ones shown
+  const allValues: number[] = [...groups.values()]
+    .flat()
+    .map((r) => r.value)
+    .filter((v): v is number => typeof v === "number");
 
   for (const [key, rows] of groups) {
     if (seriesIdx >= maxSeries) {
@@ -112,7 +146,7 @@ export function formatPromqlResponse(
     if (hasTime && hasValue) {
       // Time series table
       lines.push("| time | value |", "| --- | --- |");
-      const shown = rows.slice(0, 20);
+      const shown = rows.slice(0, perSeries);
       for (const row of shown) {
         const t = typeof row.time === "number" && row.time > 1_000_000_000_000
           ? fmtTime(row.time as number)
@@ -121,10 +155,9 @@ export function formatPromqlResponse(
           ? fmtNum(row.value as number)
           : String(row.value ?? "-");
         lines.push(`| ${t} | ${v} |`);
-        if (typeof row.value === "number") allValues.push(row.value as number);
       }
-      if (rows.length > 20) {
-        lines.push(`| ... | (${rows.length - 20} more rows) |`);
+      if (rows.length > perSeries) {
+        lines.push(`| ... | (${rows.length - perSeries} more rows; raise limit to see them) |`);
       }
     } else {
       // Instant vector or other format
@@ -134,7 +167,7 @@ export function formatPromqlResponse(
       if (colKeys.length > 0) {
         lines.push(`| ${colKeys.join(" | ")} |`);
         lines.push(`| ${colKeys.map(() => "---").join(" | ")} |`);
-        for (const row of rows.slice(0, 20)) {
+        for (const row of rows.slice(0, perSeries)) {
           lines.push(
             `| ${colKeys.map((k) => fmtCell(row[k])).join(" | ")} |`
           );
@@ -202,11 +235,10 @@ export function formatOpenMetricsList(
 
   // Workflow hint
   lines.push(
-    `**PromQL Workflow**: To create a reusable query from the metrics above:`,
+    `**PromQL Workflow**: run a metric above directly:`,
     "",
-    `\`whatap_create_promql(projectCode=${projectCode}, name="descriptive name", query="<suggested query>")\``,
+    `\`whatap_query_data(projectCode=${projectCode}, query="<suggested query>")\``,
     "",
-    `Validated queries are saved permanently — reuse with \`whatap_query_data(savedQuery="name")\`.`,
     `Common patterns: counter→\`rate(m[5m])\`, gauge→\`m\`, histogram→\`histogram_quantile(0.95, rate(m_bucket[5m]))\``,
     ""
   );

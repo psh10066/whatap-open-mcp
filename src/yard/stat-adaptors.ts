@@ -17,6 +17,13 @@
 import { CATALOG_RAW } from "../data/mxql-catalog.js";
 import { fillMarkers } from "./markers.js";
 
+/**
+ * Per-query timeout for the statistics templates. Over 30 days the SQL
+ * statistics query alone took 27s (2026-12-11), at the client's default 30s;
+ * under load it timed out.
+ */
+export const STAT_TIMEOUT_MS = 90_000;
+
 /** Groups the yard keeps per GROUP step before dropping rows silently. */
 export const GROUP_CAP = 10_000;
 /** Adaptors switch to the hourly template at this window length. */
@@ -123,5 +130,75 @@ export function errorClassTotalsMql(stime: number, etime: number): string {
     'UPDATE {key:"count", value:sum}',
     "ORDER {key:count, sort:desc}",
     "HVTEXT {hash:classHash, key:class, type:error, timefield:tt}",
+  ].join("\n");
+}
+
+/** What a transaction or SQL ranking is ordered by. */
+export type StatOrder = "time" | "count" | "error" | "max";
+
+// Column names before the template's RENAME (ORDER1) and after it (ORDER2).
+const TX_ORDER: Record<StatOrder, [string, string]> = {
+  time: ["tx_time_sum", "timeSum"],
+  count: ["tx_count", "count"],
+  error: ["tx_error", "error"],
+  max: ["tx_time_max", "timeMax"],
+};
+const SQL_ORDER: Record<StatOrder, [string, string]> = {
+  time: ["sql_time_sum", "timeSum"],
+  count: ["sql_count", "countTotal"],
+  error: ["sql_error", "countError"],
+  max: ["sql_time_max", "timeMax"],
+};
+
+/**
+ * Fills a transaction_stat / sql_stat template the way errorStatQuery fills
+ * error_stat: project-wide, per-hour GROUP cap, caller's row count last. The
+ * hourly variants have no ORDER1/LIMIT1; fillMarkers ignores unused values.
+ * Checked live 2026-12-11: both return service / SQL text via HVTEXT.
+ */
+function rankedStatQuery(
+  base: string,
+  order: [string, string],
+  stime: number,
+  etime: number,
+  limit: number
+): StatQuery {
+  const path = isHourlyWindow(stime, etime) ? `${base}_1h` : base;
+  const mql = fillMarkers(template(path), {
+    FILTER: "",
+    AGENT: PROJECT_AGENT,
+    ORDER1: `ORDER {key:${order[0]}, sort:desc}`,
+    ORDER2: `ORDER {key:${order[1]}, sort:desc}`,
+    LIMIT1: `LIMIT {everytime:${GROUP_CAP}}`,
+    LIMIT2: `LIMIT ${limit}`,
+  });
+  return { path, mql };
+}
+
+/** Transactions per service: `service`, `count`, `error`, `timeSum`, `timeAvg`, `timeMax`, … */
+export function transactionStatQuery(stime: number, etime: number, limit: number, order: StatOrder = "time"): StatQuery {
+  return rankedStatQuery("mxql/apm/stat/transaction_stat", TX_ORDER[order], stime, etime, limit);
+}
+
+/** SQL per statement + DB: `sql`, `db`, `service`, `countTotal`, `timeSum`, `timeAvg`, `timeMax`, … */
+export function sqlStatQuery(stime: number, etime: number, limit: number, order: StatOrder = "time"): StatQuery {
+  return rankedStatQuery("mxql/apm/stat/sql_stat", SQL_ORDER[order], stime, etime, limit);
+}
+
+/**
+ * Exact total calls over the window for transaction (tx_count) or SQL
+ * (sql_count) statistics: one group, so nothing is dropped. Compared with the
+ * ranked query's coverage to say how much the 10,000-group cut left out.
+ */
+export function statTotalMql(stime: number, etime: number, kind: "tx" | "sql"): string {
+  const category = `db3_stat_${kind}${isHourlyWindow(stime, etime) ? "{h1}" : ""}`;
+  const field = kind === "tx" ? "tx_count" : "sql_count";
+  return [
+    `CATEGORY ${category}`,
+    "FLEXLOAD",
+    'CREATE {key:one, expr:"1"}',
+    "DELETE time",
+    `GROUP {pk:[one], merge:[${field}]}`,
+    `UPDATE {key:${field}, value:sum}`,
   ].join("\n");
 }

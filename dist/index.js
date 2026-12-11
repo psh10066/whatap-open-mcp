@@ -549,7 +549,7 @@ var WhatapApiClient = class {
     });
   }
   // --- MXQL operations ---
-  async executeMxqlText(pcode, params) {
+  async executeMxqlText(pcode, params, opts = {}) {
     const token = await this.getProjectToken(pcode);
     const payload = {
       pageKey: MXQL_PAGE_KEY,
@@ -563,7 +563,8 @@ var WhatapApiClient = class {
       {
         method: "POST",
         body: JSON.stringify(payload),
-        headers: { "Content-Type": "application/json" }
+        headers: { "Content-Type": "application/json" },
+        ...opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {}
       }
     );
     const data = await res.json();
@@ -700,7 +701,7 @@ LIMIT 1`;
         "x-whatap-pcode": String(pcode),
         ...init?.headers
       },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT)
+      signal: init?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT)
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
@@ -711,6 +712,269 @@ LIMIT 1`;
     return res;
   }
 };
+
+// src/utils/errors.ts
+var LocalArgumentError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = new.target.name;
+  }
+};
+
+// src/api/limits.ts
+var MAX_WINDOW_MS = 32 * 864e5;
+var MAX_LIMIT = 1e5;
+function checkLimit(limit) {
+  if (!Number.isInteger(limit)) {
+    throw new LocalArgumentError(`limit must be a whole number, got ${limit}.`);
+  }
+  if (limit < 1) {
+    throw new LocalArgumentError(
+      `limit must be between 1 and ${MAX_LIMIT.toLocaleString("en-US")}, got ${limit}.`
+    );
+  }
+  if (limit > MAX_LIMIT) {
+    throw new LocalArgumentError(
+      `limit ${limit.toLocaleString("en-US")} exceeds the WhaTap API maximum of ${MAX_LIMIT.toLocaleString("en-US")}. Use a smaller limit, or split the window with stime/etime and query each part.`
+    );
+  }
+}
+
+// src/utils/time.ts
+var TimeArgumentError = class extends LocalArgumentError {
+};
+var UNIT_MS = {
+  s: 1e3,
+  m: 6e4,
+  h: 36e5,
+  d: 864e5,
+  w: 6048e5
+};
+function parseDuration(range) {
+  const trimmed = range.trim().toLowerCase();
+  const shortMatch = trimmed.match(/^(\d+)\s*([smhdw])$/);
+  if (shortMatch) {
+    return parseInt(shortMatch[1], 10) * UNIT_MS[shortMatch[2]];
+  }
+  const longMatch = trimmed.match(
+    /^(?:last\s+)?(\d+)\s+(second|minute|hour|day|week)s?$/
+  );
+  if (longMatch) {
+    const amount = parseInt(longMatch[1], 10);
+    const unit = longMatch[2];
+    const unitKey = unit === "second" ? "s" : unit === "minute" ? "m" : unit === "hour" ? "h" : unit === "day" ? "d" : "w";
+    return amount * UNIT_MS[unitKey];
+  }
+  throw new TimeArgumentError(
+    `Invalid time range format: "${range}". Use formats like "5m", "1h", "7d", or "last 30 minutes". timeRange is a length only; for a past window pass stime/etime (e.g. stime="2026-05-14T09:00:00+09:00", etime="2026-05-14T10:00:00+09:00").`
+  );
+}
+function parseTimeRange(range) {
+  const etime = Date.now();
+  return { stime: etime - parseDuration(range), etime };
+}
+function fmtSpan(ms2) {
+  const d = Math.floor(ms2 / 864e5);
+  const h = Math.floor(ms2 % 864e5 / 36e5);
+  const m = Math.floor(ms2 % 36e5 / 6e4);
+  return [d && `${d}d`, h && `${h}h`, m && `${m}m`].filter(Boolean).join(" ") || `${ms2}ms`;
+}
+function checkWindowSpan(stime, etime) {
+  const span = etime - stime;
+  if (span < MAX_WINDOW_MS) return;
+  const firstEnd = stime + MAX_WINDOW_MS - 864e5;
+  throw new TimeArgumentError(
+    `Time window is ${fmtSpan(span)}; the WhaTap API rejects a window of 32 days or more ("The maximum search period is one month"). Split it with stime/etime into parts under 32 days, e.g. stime="${iso(stime)}", etime="${iso(firstEnd)}", then continue from there.`
+  );
+}
+var ISO_WITH_OFFSET = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})$/i;
+var ISO_WITHOUT_OFFSET = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?$/;
+function parseTimePoint(value, name = "time") {
+  const v = value.trim();
+  if (/^\d{13}$/.test(v)) return parseInt(v, 10);
+  if (/^\d{10}$/.test(v)) return parseInt(v, 10) * 1e3;
+  const iso3 = v.match(ISO_WITH_OFFSET);
+  if (iso3) {
+    let offset = iso3[3].toUpperCase();
+    if (offset !== "Z" && !offset.includes(":")) {
+      offset = `${offset.slice(0, 3)}:${offset.slice(3)}`;
+    }
+    const ms2 = Date.parse(`${iso3[1]}T${iso3[2]}${offset}`);
+    if (!Number.isNaN(ms2)) return ms2;
+  }
+  if (ISO_WITHOUT_OFFSET.test(v)) {
+    throw new TimeArgumentError(
+      `${name} "${value}" has no timezone offset. Add one, e.g. "${v.includes("T") || v.includes(" ") ? v.replace(" ", "T") : `${v}T00:00:00`}+09:00" for KST or "...Z" for UTC.`
+    );
+  }
+  throw new TimeArgumentError(
+    `Invalid ${name}: "${value}". Use epoch milliseconds (e.g. "1778716800000") or ISO 8601 with offset (e.g. "2026-05-14T09:00:00+09:00").`
+  );
+}
+function iso(ms2) {
+  return new Date(ms2).toISOString().replace(".000Z", "Z");
+}
+function resolveTimeWindow(opts) {
+  const hasS = opts.stime !== void 0 && opts.stime.trim() !== "";
+  const hasE = opts.etime !== void 0 && opts.etime.trim() !== "";
+  if (!hasS && !hasE) {
+    const { stime: stime2, etime: etime2 } = parseTimeRange(opts.timeRange);
+    checkWindowSpan(stime2, etime2);
+    return { stime: stime2, etime: etime2, label: opts.timeRange, absolute: false };
+  }
+  let stime;
+  let etime;
+  if (hasS && hasE) {
+    stime = parseTimePoint(opts.stime, "stime");
+    etime = parseTimePoint(opts.etime, "etime");
+  } else if (hasS) {
+    stime = parseTimePoint(opts.stime, "stime");
+    etime = stime + parseDuration(opts.timeRange);
+  } else {
+    etime = parseTimePoint(opts.etime, "etime");
+    stime = etime - parseDuration(opts.timeRange);
+  }
+  if (stime >= etime) {
+    throw new TimeArgumentError(
+      `Invalid time window: stime (${iso(stime)}) must be before etime (${iso(etime)}).`
+    );
+  }
+  checkWindowSpan(stime, etime);
+  return { stime, etime, label: `${iso(stime)} \u2192 ${iso(etime)}`, absolute: true };
+}
+function requestedWindow(timeRange, stime, etime) {
+  if (!stime && !etime) return timeRange;
+  return `stime=${stime ?? "-"}, etime=${etime ?? "-"}, timeRange=${timeRange}`;
+}
+
+// src/utils/downsample.ts
+var IDENTITY_NUMERIC = /^(oid|pcode|okind|onode|stime|etime|_id_|.*_hash|.*Hash)$/;
+var BOOKKEEPING = /^_(?!id_$|name_$)/;
+function downsampleRows(result, bucketMs, inputCut = false) {
+  const head = result.find((r) => r["_head_"]);
+  const data = result.filter((r) => !r["_head_"] && !r["error"]);
+  if (!data.some((r) => typeof r["time"] === "number")) return null;
+  const metrics = /* @__PURE__ */ new Set();
+  for (const r of data) {
+    for (const [k, v] of Object.entries(r)) {
+      if (k !== "time" && typeof v === "number" && !IDENTITY_NUMERIC.test(k) && !BOOKKEEPING.test(k)) metrics.add(k);
+    }
+  }
+  if (metrics.size === 0) return null;
+  const metricList = [...metrics];
+  const buckets = /* @__PURE__ */ new Map();
+  let lastTime = -Infinity;
+  for (const r of data) {
+    const t = r["time"];
+    if (typeof t !== "number") continue;
+    lastTime = Math.max(lastTime, t);
+    const start = Math.floor(t / bucketMs) * bucketMs;
+    const entity = {};
+    for (const [k, v] of Object.entries(r)) {
+      if (k !== "time" && !metrics.has(k) && !BOOKKEEPING.test(k)) entity[k] = v;
+    }
+    const ek = JSON.stringify(entity);
+    const key = `${start}|${ek}`;
+    let a = buckets.get(key);
+    if (!a) {
+      a = { time: start, entity, n: 0, sum: {}, cnt: {}, min: {}, max: {} };
+      buckets.set(key, a);
+    }
+    a.n++;
+    for (const m of metricList) {
+      const v = r[m];
+      if (typeof v !== "number" || !Number.isFinite(v)) continue;
+      a.sum[m] = (a.sum[m] ?? 0) + v;
+      a.cnt[m] = (a.cnt[m] ?? 0) + 1;
+      a.min[m] = Math.min(a.min[m] ?? Infinity, v);
+      a.max[m] = Math.max(a.max[m] ?? -Infinity, v);
+    }
+  }
+  const cutAt = inputCut ? Math.floor(lastTime / bucketMs) * bucketMs : void 0;
+  const out = [...buckets.values()].filter((a) => cutAt === void 0 || a.time < cutAt).sort((x, y) => x.time - y.time).map((a) => {
+    const row = { time: a.time, ...a.entity };
+    for (const m of metricList) {
+      if (!a.cnt[m]) continue;
+      row[m] = a.sum[m] / a.cnt[m];
+      row[`${m}_min`] = a.min[m];
+      row[`${m}_max`] = a.max[m];
+    }
+    row["samples"] = a.n;
+    return row;
+  });
+  const types = {};
+  const hv = head?.["_head_"];
+  if (hv && typeof hv === "object") {
+    for (const [k, v] of Object.entries(hv)) {
+      const bare = k.replace(/\$$/, "");
+      types[bare] = v;
+      if (metrics.has(bare)) {
+        types[`${bare}_min`] = v;
+        types[`${bare}_max`] = v;
+      }
+    }
+  }
+  return { rows: [{ _head_: types }, ...out], inputRows: data.length, metrics: metricList, lastTime, cutAt };
+}
+function recordSpacing(result) {
+  const times = /* @__PURE__ */ new Map();
+  for (const r of result) {
+    const t = r["time"];
+    if (r["_head_"] || typeof t !== "number") continue;
+    const k = String(r["_id_"] ?? r["oid"] ?? r["oname"] ?? r["_name_"] ?? "");
+    (times.get(k) ?? times.set(k, []).get(k)).push(t);
+  }
+  const gaps = [...times.values()].map((ts) => {
+    ts.sort((a, b) => a - b);
+    let g = Infinity;
+    for (let i = 1; i < ts.length; i++) if (ts[i] > ts[i - 1]) g = Math.min(g, ts[i] - ts[i - 1]);
+    return g;
+  }).filter(Number.isFinite).sort((a, b) => a - b);
+  return gaps.length ? gaps[Math.floor(gaps.length / 2)] : void 0;
+}
+function rawWindowOf(mxql) {
+  const raw = categoryEntries(mxql)?.[0][1];
+  return raw === "unlimit" ? void 0 : raw;
+}
+function spacingLabel(ms2) {
+  return ms2 % 36e5 === 0 ? `${ms2 / 36e5}-hour` : ms2 % 6e4 === 0 ? `${ms2 / 6e4}-minute` : `${Math.round(ms2 / 1e3)}-second`;
+}
+function categoryEntries(mxql) {
+  const body = mxql?.match(/CATEGORY\s*\{(.*)\}\s*$/m)?.[1];
+  if (!body) return void 0;
+  const entries = [...body.matchAll(/["'][^"'{]+(?:\{(\w+)\})?["']\s*:\s*["']?([0-9]+[smhdw]|unlimit)/g)].map((m) => [m[1], m[2]]);
+  return entries.length >= 2 && !entries[0][0] ? entries : void 0;
+}
+var ROLLUP_LABEL = { m5: "5-minute rollup", h1: "1-hour rollup" };
+function categoryWindows(mxql) {
+  const only = onlyRollup(mxql);
+  if (only) return `only \`{${only}}\` (${ROLLUP_LABEL[only] ?? "rollup"}) records, at any window`;
+  const entries = categoryEntries(mxql);
+  if (!entries) return void 0;
+  return entries.map(([mod, dur], i) => {
+    const what = i === 0 || !mod ? "raw data" : `\`{${mod}}\` (${ROLLUP_LABEL[mod] ?? "rollup"})`;
+    const upTo = dur === "unlimit" ? "beyond" : i === 0 ? `for windows up to ${dur}` : `up to ${dur}`;
+    return `${what} ${upTo}`;
+  }).join(", ");
+}
+function onlyRollup(mxql) {
+  const line = mxql?.match(/^\s*CATEGORY\s+(.*)$/m)?.[1]?.trim();
+  if (!line) return void 0;
+  const names = [...line.matchAll(/["']?([\w.-]+)(?:\{(\w+)\})?["']?\s*(?::\s*["']?(?:[0-9]+[smhdw]|unlimit)["']?)?/g)].filter((m) => m[1]);
+  return names.length === 1 ? names[0][2] : void 0;
+}
+var ROLLUP_MS = { m5: 3e5, h1: 36e5 };
+function expectedSpacing(mxql, windowMs) {
+  const only = onlyRollup(mxql);
+  if (only) return ROLLUP_MS[only];
+  const entries = categoryEntries(mxql);
+  if (!entries) return void 0;
+  for (const [mod, dur] of entries) {
+    if (dur === "unlimit" || windowMs <= parseDuration(dur)) return mod ? ROLLUP_MS[mod] : void 0;
+  }
+  const last = entries[entries.length - 1][0];
+  return last ? ROLLUP_MS[last] : void 0;
+}
 
 // src/utils/semantic.ts
 var ENTITY_LABELS = {
@@ -728,7 +992,7 @@ function classifyResultType(path, opts) {
   const filename = path.split("/").pop() ?? "";
   const normalized = opts?.selectFields ? normalizeFields(opts.selectFields) : [];
   const hasTimeField = normalized.includes("time");
-  const hasGroupTime = opts?.rawMxql?.includes("timeunit:") || opts?.rawMxql?.includes("GROUP") || false;
+  const hasGroupTime = opts?.rawMxql?.includes("timeunit:") ?? false;
   let entityLevel = "unknown";
   if (/_oid($|_)/.test(filename)) entityLevel = "agent";
   else if (/_okind($|_)/.test(filename)) entityLevel = "kind";
@@ -757,7 +1021,10 @@ function classifyResultType(path, opts) {
     resultType = "snapshot";
   }
   let timeBucket = "5s";
-  if (/_daily/i.test(filename)) timeBucket = "5m";
+  const only = onlyRollup(opts?.rawMxql);
+  if (only === "m5") timeBucket = "5m";
+  else if (only === "h1") timeBucket = "1h";
+  else if (/_daily/i.test(filename)) timeBucket = "5m";
   else if (/_month/i.test(filename)) timeBucket = "1d";
   else if (/act_tx|active_stat/i.test(filename)) timeBucket = "15s";
   const eLabel = ENTITY_LABELS[entityLevel];
@@ -793,8 +1060,7 @@ function formatSemanticHeader(sem, rows) {
     `**Result**: ${sem.resultType}`,
     `**Grain**: ${sem.grain}`
   ];
-  const trunc = rows.displayed >= rows.total;
-  parts.push(`**Rows**: ${rows.displayed}${trunc ? "+" : ""}`);
+  parts.push(`**Rows**: ${rows.displayed}${rows.truncated ? "+ (limit reached, more rows exist)" : ""}`);
   if (!sem.rankingSafe) {
     parts.push(`**Sort**: ${sem.sort}`);
   }
@@ -15748,7 +16014,8 @@ function buildFieldGuide(category, fields) {
     }
     entries.push({
       name: field,
-      desc: fm.description ?? fm.summary_guide.slice(0, 60) + "\u2026",
+      // summary_guide is analysis advice, not a description; a newline would break the table row
+      desc: fm.description ? fm.description.replace(/\s+/g, " ").trim() : "\u2014",
       range
     });
   }
@@ -15785,7 +16052,7 @@ function buildThresholdAlerts(category, stats) {
     const exceeds = thresh.op === "<=" ? max > thresh.value : max >= thresh.value;
     if (exceeds) {
       alerts.push(
-        `> **${field}**: max ${max.toFixed(1)} exceeds recommended ${fm.normal_operation.recommended}`
+        `> **${field}**: max ${Number.isInteger(max) ? max : max.toFixed(2)} exceeds recommended ${fm.normal_operation.recommended}`
       );
     }
   }
@@ -15861,25 +16128,27 @@ function formatMxqlResponse(data, options = {}) {
       lines.push(
         formatSemanticHeader(semantics, {
           displayed: limited.length,
-          total: dataRows.length
+          total: dataRows.length,
+          truncated
         })
       );
     }
     if (queryMeta) {
       lines.push(
-        `**Period**: ${fmtTime(queryMeta.stime)} \u2192 ${fmtTime(queryMeta.etime)}`
+        `**Period**: ${fmtTime(queryMeta.stime)} \u2192 ${fmtTime(queryMeta.etime)}${kstRange(queryMeta.stime, queryMeta.etime)}`
       );
     }
     if (semantics || queryMeta) lines.push("");
+    if (options.notes?.length) lines.push(...options.notes, "");
     const coverage = truncated && queryMeta && semantics?.resultType !== "ranking" ? truncatedCoverage(dataRows, queryMeta.etime) : void 0;
     if (coverage && coverage.first === coverage.last) {
       lines.push(
-        `> **Truncated at limit ${maxRows.toLocaleString("en-US")}.** All returned rows are at ${fmtTime(coverage.last)}, and even that time is cut: it has more rows than the limit. Nothing after it was returned. Do not treat this as the whole Period. Calling again from the same stime returns the same rows; raise limit well above ${maxRows.toLocaleString("en-US")}, or narrow the query.`,
+        `> **Truncated at limit ${maxRows.toLocaleString("en-US")}.** All returned rows are at ${fmtTime(coverage.last)}${kstAt(coverage.last)}, and even that time is cut: it has more rows than the limit. Nothing after it was returned. Do not treat this as the whole Period. Calling again from the same stime returns the same rows; raise limit well above ${maxRows.toLocaleString("en-US")}, or narrow the query.`,
         ""
       );
     } else if (coverage) {
       lines.push(
-        `> **Truncated at limit ${maxRows.toLocaleString("en-US")}.** Returned rows span ${fmtTime(coverage.first)} \u2192 ${fmtTime(coverage.last)}; nothing after ${fmtTime(coverage.last)} was returned, and rows at that time may be partial. Do not treat this as the whole Period. To continue, call again with stime="${isoTime(coverage.last)}" (same etime) and drop rows already seen.`,
+        `> **Truncated at limit ${maxRows.toLocaleString("en-US")}.** Returned rows span ${fmtTime(coverage.first)} \u2192 ${fmtTime(coverage.last)}${kstRange(coverage.first, coverage.last)}; nothing after ${fmtTime(coverage.last)} was returned, and rows at that time may be partial. Do not treat this as the whole Period. To continue, call again with stime="${isoTime(coverage.last)}"${kstAt(coverage.last)} (same etime) and drop rows already seen. ` + (options.downsampled ? `For the whole window in one call, raise limit (rows here are buckets) or use a larger downsample bucket.` : `For the whole window in one call, use downsample (e.g. "${bucketAbove(options.recordMs)}") or a larger limit.`),
         ""
       );
     }
@@ -15896,7 +16165,7 @@ function formatMxqlResponse(data, options = {}) {
         );
       }
     }
-    lines.push(formatTable(limited, headerTypes));
+    lines.push(formatTable(limited, headerTypes, options.maxTableChars));
     const entityNote = entityColumnNote(limited, resolveColumns(limited));
     if (entityNote) lines.push("", entityNote);
     if (truncated && !semantics && !coverage) {
@@ -15927,9 +16196,10 @@ function formatMxqlResponse(data, options = {}) {
       const fieldStats = {};
       for (const col of cols) {
         const values = limited.map((r) => r[col]).filter((v) => typeof v === "number");
+        const peaks = limited.map((r) => r[`${col}_max`]).filter((v) => typeof v === "number");
         if (values.length >= 2 && new Set(values).size > 1) {
           fieldStats[col] = {
-            max: Math.max(...values),
+            max: Math.max(...peaks.length ? peaks : values),
             avg: values.reduce((a, b) => a + b, 0) / values.length
           };
         }
@@ -15945,7 +16215,7 @@ function formatMxqlResponse(data, options = {}) {
   } else if (data && typeof data === "object") {
     if (queryMeta) {
       lines.push(
-        `**Period**: ${fmtTime(queryMeta.stime)} \u2192 ${fmtTime(queryMeta.etime)}`,
+        `**Period**: ${fmtTime(queryMeta.stime)} \u2192 ${fmtTime(queryMeta.etime)}${kstRange(queryMeta.stime, queryMeta.etime)}`,
         ""
       );
     }
@@ -15985,6 +16255,11 @@ var UNIT_SUFFIX = {
 var TABLE_HIDDEN_COLS = /* @__PURE__ */ new Set(["_head_", "_type_", "_rows_"]);
 var ENTITY_COLS = ["_name_", "_id_"];
 var NON_METRIC_COLS = /* @__PURE__ */ new Set([...TABLE_HIDDEN_COLS, ...ENTITY_COLS]);
+var SUMMARY_SKIP_COLS = /* @__PURE__ */ new Set(["time", "oid", "pcode", "stime", "etime", "samples"]);
+var ID_LIKE = /(^|_)hash$|Hash$|^(okind|onode|datname|usename|client_hostname)$/;
+function isSummaryMetric(col) {
+  return !NON_METRIC_COLS.has(col) && !SUMMARY_SKIP_COLS.has(col) && !ID_LIKE.test(col);
+}
 function entityColumnNote(rows, shown) {
   const has = (c) => shown.includes(c);
   if (!ENTITY_COLS.some(has)) return null;
@@ -16036,7 +16311,7 @@ function resolveColumns(rows) {
   }
   return columns;
 }
-function formatTable(rows, headerTypes = {}) {
+function formatTable(rows, headerTypes = {}, maxChars = MAX_TABLE_CHARS) {
   if (rows.length === 0) return "";
   const columns = resolveColumns(rows);
   const displayColumns = columns.map((col) => {
@@ -16045,10 +16320,21 @@ function formatTable(rows, headerTypes = {}) {
   });
   const header = `| ${displayColumns.join(" | ")} |`;
   const sep = `| ${columns.map(() => "---").join(" | ")} |`;
-  const body = rows.map(
-    (row) => `| ${columns.map((c) => formatValue(row[c], c)).join(" | ")} |`
-  ).join("\n");
-  return [header, sep, body].join("\n");
+  const out = [header, sep];
+  let size = header.length + sep.length;
+  for (let i = 0; i < rows.length; i++) {
+    const line = `| ${columns.map((c) => formatValue(rows[i][c], c)).join(" | ")} |`;
+    if (size + line.length > maxChars && i > 0) {
+      out.push(
+        "",
+        `> **Display cut at ${i.toLocaleString("en-US")} of ${rows.length.toLocaleString("en-US")} rows**: the table passed ${maxChars.toLocaleString("en-US")} characters. Use downsample, a shorter window, $oid, or whatap_transaction_summary / whatap_error_summary for rankings.`
+      );
+      break;
+    }
+    out.push(line);
+    size += line.length + 1;
+  }
+  return out.join("\n");
 }
 function formatObject(obj) {
   return Object.entries(obj).map(([k, v]) => `- **${k}**: ${formatValue(v)}`).join("\n");
@@ -16062,7 +16348,13 @@ function formatValue(v, field) {
     return Number.isInteger(v) ? String(v) : v.toFixed(2);
   }
   if (typeof v === "object") return JSON.stringify(v);
-  return String(v);
+  return cellText(String(v));
+}
+var MAX_CELL_CHARS = 300;
+var MAX_TABLE_CHARS = 6e4;
+function cellText(s2) {
+  const t = s2.replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
+  return t.length > MAX_CELL_CHARS ? `${t.slice(0, MAX_CELL_CHARS - 1)}\u2026` : t;
 }
 function truncatedCoverage(rows, etime) {
   let first = Infinity;
@@ -16076,20 +16368,33 @@ function truncatedCoverage(rows, etime) {
   if (last === -Infinity || last >= etime) return void 0;
   return { first, last };
 }
-function isoTime(ms) {
-  return new Date(ms).toISOString().replace(".000Z", "Z");
+function isoTime(ms2) {
+  return new Date(ms2).toISOString().replace(".000Z", "Z");
 }
-function fmtTime(ms) {
-  return new Date(ms).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+function fmtTime(ms2) {
+  return new Date(ms2).toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
-function fmtNum(n) {
-  if (Number.isInteger(n)) return String(n);
-  return n.toFixed(1);
+var BUCKETS = [["1m", 6e4], ["15m", 9e5], ["1h", 36e5], ["6h", 216e5], ["1d", 864e5]];
+function bucketAbove(recordMs) {
+  return (BUCKETS.find(([, ms2]) => ms2 > (recordMs ?? 5e3)) ?? BUCKETS[BUCKETS.length - 1])[0];
+}
+function kstAt(ms2) {
+  return kstRange(ms2, ms2).replace(/ → .*\)$/, ")");
+}
+function kstRange(stime, etime) {
+  return ` (KST ${kstTime(stime)} \u2192 ${kstTime(etime)})`;
+}
+function kstTime(ms2) {
+  return new Date(ms2 + 9 * 36e5).toISOString().replace("T", " ").slice(0, 19);
+}
+function fmtNum(n2) {
+  if (Number.isInteger(n2)) return String(n2);
+  return n2.toFixed(1);
 }
 function computeSummaryStats(rows, headerTypes, rowCounts) {
   if (rows.length < 3) return null;
-  const META_COLS = NON_METRIC_COLS;
-  const SKIP_COLS = /* @__PURE__ */ new Set(["time", "oid", "pcode"]);
+  const perSeries = seriesSummary(rows, headerTypes, rowCounts);
+  if (perSeries) return perSeries;
   const allCols = /* @__PURE__ */ new Set();
   for (const row of rows) {
     for (const key of Object.keys(row)) {
@@ -16099,22 +16404,26 @@ function computeSummaryStats(rows, headerTypes, rowCounts) {
   const typedCols = [];
   const numericCols = [];
   for (const col of allCols) {
-    if (META_COLS.has(col) || SKIP_COLS.has(col)) continue;
+    if (!isSummaryMetric(col)) continue;
     if (headerTypes[col]) {
       typedCols.push(col);
     } else {
       numericCols.push(col);
     }
   }
-  const candidates = [...typedCols, ...numericCols];
+  const ranged = (c) => /_(min|max)$/.test(c) && allCols.has(c.replace(/_(min|max)$/, ""));
+  const candidates = [...typedCols, ...numericCols].filter((c) => !ranged(c));
   const parts = [];
+  const nums = (col) => rows.map((r) => r[col]).filter((v) => typeof v === "number");
   for (const col of candidates) {
     if (parts.length >= 5) break;
-    const values = rows.map((r) => r[col]).filter((v) => typeof v === "number");
+    const values = nums(col);
     if (values.length < 2) continue;
     if (new Set(values).size === 1) continue;
-    const min = Math.min(...values);
-    const max = Math.max(...values);
+    const lo = nums(`${col}_min`);
+    const hi = nums(`${col}_max`);
+    const min = Math.min(...values, ...lo);
+    const max = Math.max(...values, ...hi);
     const avg = values.reduce((a, b) => a + b, 0) / values.length;
     const suffix = UNIT_SUFFIX[headerTypes[col]] ?? "";
     const u = suffix ? ` ${suffix}` : "";
@@ -16126,15 +16435,58 @@ function computeSummaryStats(rows, headerTypes, rowCounts) {
   const label = rowCounts && rowCounts.displayed < rowCounts.total ? `${rowCounts.displayed} of ${rowCounts.total} rows, sample only` : `${rows.length} rows`;
   return `**Summary** (${label}): ${parts.join(" | ")}`;
 }
+function seriesSummary(rows, headerTypes, rowCounts) {
+  if (!rows.some((r) => typeof r["time"] === "number")) return null;
+  const keyOf = (r) => r["_id_"] ?? r["oid"] ?? r["oname"] ?? r["_name_"];
+  const groups = /* @__PURE__ */ new Map();
+  for (const r of rows) {
+    const k = keyOf(r);
+    if (k == null) return null;
+    (groups.get(String(k)) ?? groups.set(String(k), []).get(String(k))).push(r);
+  }
+  if (groups.size < 2) return null;
+  const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))].filter(
+    (c) => isSummaryMetric(c) && !/_(min|max)$/.test(c) && rows.some((r) => typeof r[c] === "number")
+  );
+  if (cols.length === 0) return null;
+  const nums = (rs, c) => rs.map((r) => r[c]).filter((v) => typeof v === "number");
+  const MAX_SERIES = 10;
+  const parts = [];
+  for (const col of cols.slice(0, 2)) {
+    const suffix = UNIT_SUFFIX[headerTypes[col]] ?? "";
+    const u = suffix ? ` ${suffix}` : "";
+    const stats = [...groups.entries()].map(([, rs]) => {
+      const v = nums(rs, col);
+      const lo = nums(rs, `${col}_min`);
+      const hi = nums(rs, `${col}_max`);
+      return {
+        name: String(rs[0]["_name_"] ?? rs[0]["oname"] ?? keyOf(rs[0])),
+        min: Math.min(...lo.length ? lo : v),
+        max: Math.max(...hi.length ? hi : v),
+        avg: v.length ? v.reduce((a, b) => a + b, 0) / v.length : NaN
+      };
+    }).filter((s2) => Number.isFinite(s2.avg));
+    stats.sort((a, b) => b.max - a.max);
+    const shown = stats.slice(0, MAX_SERIES).map(
+      (s2) => `${s2.name} ${fmtNum(s2.min)}\u2013${fmtNum(s2.max)}${u} (avg ${fmtNum(s2.avg)}${u})`
+    );
+    const more = stats.length > MAX_SERIES ? `; ${stats.length - MAX_SERIES} more series` : "";
+    parts.push(`**${col}** by series: ${shown.join("; ")}${more}`);
+  }
+  const label = rowCounts && rowCounts.displayed < rowCounts.total ? `${rowCounts.displayed} of ${rowCounts.total} rows, sample only` : `${rows.length} rows`;
+  return `**Summary** (${label}, ${groups.size} series, highest max first): ${parts.join(" | ")}`;
+}
 
 // src/utils/descriptions.ts
-var PARAM_PROJECT_CODE = "Project code (pcode). Get this by calling whatap_list_projects first \u2014 it returns all accessible projects with their pcodes.";
-var PARAM_TIME_RANGE_OPTIONAL = 'Time range (default: "5m"). Examples: "5m", "1h", "6h", "1d", "last 30 minutes". Ends now unless stime or etime is given. The window must be under 32 days.';
+var DESCRIBE_QUERY_CASES = "a query whose SELECT takes $field (it returns no metric column until you supply one; describe_query shows the field names), or a filterable column COMMON PATHS does not show";
+var DESCRIBE_QUERY_HINT = "describe_query only for a $field query or a filterable column COMMON PATHS does not show";
+var PARAM_PROJECT_CODE = "Project code (pcode). If you do not have it, whatap_list_projects returns every accessible project with its pcode.";
+var PARAM_TIME_RANGE_OPTIONAL = 'Time range. Examples: "5m", "1h", "6h", "1d", "last 30 minutes". Ends now unless stime or etime is given. The window must be under 32 days.';
 var TIME_POINT_FORMAT = 'Epoch milliseconds as a string (e.g. "1778716800000") or ISO 8601 with an explicit offset (e.g. "2026-05-14T09:00:00+09:00"); an ISO value without an offset is rejected.';
 var PARAM_STIME = "Absolute window start, for querying a past period. " + TIME_POINT_FORMAT + " With etime: the window is exactly [stime, etime] and timeRange is ignored. Alone: the window is [stime, stime + timeRange].";
 var PARAM_ETIME = "Absolute window end. " + TIME_POINT_FORMAT + " Alone: the window is [etime - timeRange, etime].";
 var PARAM_MXQL_PATH = 'MXQL query path from the yard (e.g., "v2/sys/server_base", "v2/app/tps_pcode"). Discover paths with whatap_data_availability.';
-var PARAM_SENSITIVITY = 'Anomaly detection sensitivity: "low" = only major issues (3\u03C3 threshold), "medium" = balanced (2\u03C3, default), "high" = catch subtle issues (1.5\u03C3).';
+var PARAM_SENSITIVITY = "Anomaly thresholds, low / medium (default) / high: latency spike when the 1-minute average reaches 4\xD7 / 3\xD7 / 2\xD7 the median and at least 2s / 1s / 0.5s; error rate over 10% / 5% / 2%; transactions active over 8s above 20 / 10 / 5; TPS drop when the latest sample is below mean \u2212 3\u03C3 / 2\u03C3 / 1.5\u03C3.";
 var MXQL_PARAM_REGISTRY = {
   // Auto-set by tool — user doesn't need to provide
   $etime: { desc: "End time (Unix ms) \u2014 auto-set by timeRange", kind: "auto" },
@@ -16197,8 +16549,8 @@ var ENGLISH_DESCRIPTIONS = {
   "app/resp_time_oid": "Response time per agent",
   "app/resp_time_okind": "Response time per agent kind",
   "app/resp_time_pcode": "Response time project total",
-  "app/resp_time_pcode_daily": "TPS project total daily, 5m interval",
-  "app/resp_time_pcode_month": "TPS project total monthly, 5m interval",
+  "app/resp_time_pcode_daily": "Response time project total daily, 5m interval",
+  "app/resp_time_pcode_month": "Response time project total monthly, 1h interval",
   "app/speed": "Speed chart data (arrival_rate or tx_count fallback for java2.0_23 and below)",
   "app/stat_error_pcode": "Transaction error statistics",
   "app/stat_httpc_pcode": "External HTTP call statistics",
@@ -16209,9 +16561,9 @@ var ENGLISH_DESCRIPTIONS = {
   "app/tps_okind": "TPS per agent kind, 5s interval",
   "app/tps_pcode": "TPS project total, 5s interval",
   "app/tps_pcode_daily": "TPS project total daily, 5m interval",
-  "app/tps_pcode_month": "TPS project total monthly, 5m interval",
+  "app/tps_pcode_month": "TPS project total monthly, 1h interval",
   "app/tps_topn": "Top-N TPS per agent kind, daily, 5m interval",
-  "app/visitor_pcode_month": "Concurrent users project total, daily/monthly, 5m interval",
+  "app/visitor_pcode_month": "Visitors project total, monthly, 1h interval",
   // --- cpm (container perf monitoring) ---
   "cpm/apiserver_get_request_count_per_min": "CPU millicore count per OID",
   "cpm/container_app_cpu_quota_okind": "CPU millicore count per OKIND",
@@ -16258,7 +16610,7 @@ var ENGLISH_DESCRIPTIONS = {
   "v2/app/resp_time_oid": "Response time per agent",
   "v2/app/resp_time_okind": "Response time per agent kind",
   "v2/app/resp_time_pcode": "Response time project total",
-  "v2/app/resp_time_pcode_daily": "TPS project total daily, 5m interval",
+  "v2/app/resp_time_pcode_daily": "Response time project total daily, 5m interval",
   "v2/app/speed": "TPS per context, 5s interval",
   "v2/app/tps_oid": "TPS per agent, 5s interval",
   "v2/app/tps_okind": "TPS per agent kind, 5s interval",
@@ -16281,9 +16633,9 @@ var ENGLISH_DESCRIPTIONS = {
   "v2/logs/logsink_aggr": "Log sink aggregation with agent status",
   // --- missed entries from audit ---
   "app/act_tx_ext_oid": "Active TX count per agent by tier, including INACTIVE agents, last 15s",
-  "app/visitor_okind_month": "Concurrent users per agent kind, daily/monthly, 5m interval",
+  "app/visitor_okind_month": "Visitors per agent kind, monthly, 1h interval",
   "cpm/container_app_cpu_quota_oid": "CPU millicore count per OID",
-  "flexboard/tps_monthly": "TPS project total monthly, 5m interval",
+  "flexboard/tps_monthly": "TPS project total monthly, 1h interval",
   "ha/cluster_info": "Cluster info (returns all columns)",
   "redis/config": "Redis config parameters (use config, not settings)",
   "sys/agent_count": "Agent count summary",
@@ -16320,14 +16672,6 @@ var ENGLISH_DESCRIPTIONS = {
 function translateDescription(path, original) {
   return ENGLISH_DESCRIPTIONS[path] ?? ENGLISH_DESCRIPTIONS[path.replace(/^mxql\//, "")] ?? original;
 }
-
-// src/utils/errors.ts
-var LocalArgumentError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = new.target.name;
-  }
-};
 
 // src/utils/response.ts
 function buildErrorResponse(opts) {
@@ -16423,28 +16767,34 @@ function classifyAndBuildError(err, context) {
 }
 var NEXT_STEPS = {
   whatap_list_projects: [
-    "**Next**: `whatap_data_availability(projectCode)` to see available data for a project."
+    "**Next**: `whatap_query_data(projectCode, path)` with a COMMON PATH from its description, or `whatap_data_availability(projectCode)` to see what data a project has."
   ],
   whatap_project_info: [
     "**Next**: `whatap_list_agents(projectCode)` to see active agents."
   ],
   whatap_list_agents: [
-    "**Next**: `whatap_data_availability(projectCode)` to see available queries."
+    '**Next**: `whatap_query_data(projectCode, path, params={"$oid": "<oid>"})` for one agent\'s metrics, or `params={"$oname": "<name>"}` on a query with an oname column (agents listed without an OID).'
   ],
   whatap_data_availability: [
-    "**Next**: `whatap_describe_query(path)` for details, or `whatap_query_data(projectCode, path)` to query directly."
+    `**Next**: \`whatap_query_data(projectCode, path)\` to query directly (${DESCRIBE_QUERY_HINT}).`
   ],
   whatap_describe_query: [
-    "**Next**: `whatap_query_data(projectCode, path)` to execute."
+    '**Next**: `whatap_query_data(projectCode, path)` to execute (an OpenMetric: `query="<PromQL>"`).'
   ],
   whatap_query_data: [
     "**Explore**: `whatap_data_availability(search=keyword)` to find related queries."
   ],
   whatap_apm_anomaly: [
-    '**Next**: `whatap_query_data(projectCode, path="v2/app/tps_oid")` to drill into agent data.'
+    "**Next**: `whatap_transaction_summary(projectCode)` or `whatap_error_summary(projectCode)` for the transactions and errors behind an anomaly, with the same window."
   ],
   whatap_service_topology: [
     "**Next**: `whatap_apm_anomaly(projectCode)` to detect performance issues."
+  ],
+  whatap_error_summary: [
+    "**Next**: `whatap_apm_anomaly(projectCode)` to see which agents the errors line up with."
+  ],
+  whatap_transaction_summary: [
+    "**Next**: `whatap_error_summary(projectCode)` for the errors in the same window, or `whatap_apm_anomaly(projectCode)` for which agents were slow."
   ]
 };
 function appendNextSteps(text, toolName) {
@@ -16477,11 +16827,10 @@ function fenceMxql(src) {
   return "```mxql\n" + shown + "\n```";
 }
 function fmtWindow(stime, etime) {
-  const iso2 = (ms) => new Date(ms).toISOString().replace("T", " ").slice(0, 19);
-  const kst = (ms) => new Date(ms + 9 * 36e5).toISOString().replace("T", " ").slice(0, 19);
+  const iso3 = (ms2) => new Date(ms2).toISOString().replace("T", " ").slice(0, 19);
   return `${stime} \u2192 ${etime}
-  UTC: ${iso2(stime)} \u2192 ${iso2(etime)}
-  KST: ${kst(stime)} \u2192 ${kst(etime)}`;
+  UTC: ${iso3(stime)} \u2192 ${iso3(etime)}
+  KST: ${kstTime(stime)} \u2192 ${kstTime(etime)}`;
 }
 function renderEcho(e, projectCode, timeRange) {
   const lines = ["**What was executed**", ""];
@@ -16602,7 +16951,7 @@ function buildServerErrorResponse(opts) {
 }
 
 // src/version.ts
-var VERSION = "1.5.3-psh10066-1";
+var VERSION = "1.5.3-psh10066-2";
 
 // src/tools/project.ts
 function registerProjectTools(server, client) {
@@ -16661,14 +17010,16 @@ ${text}`;
   );
   server.tool(
     "whatap_list_agents",
-    "List servers, app instances, or DB instances in a project. Returns agent name (oname), status (active/inactive), and IP. The agents API does not return OIDs: for a server OID, query v2/sys/server_base and read its _id_ column. Only call this when the user asks about agents/instances. Do NOT call as a prerequisite before data queries \u2014 it is not needed.",
+    "List servers, app instances, or DB instances in a project. Returns agent name (oname), status (active/inactive), IP, and the OID of server and APM agents that reported in the last few minutes. Call it to turn a server or agent name into the $oid filter of whatap_query_data (e.g. a question about one server by name), or when the user asks about agents. Do NOT call as a prerequisite before data queries \u2014 it is not needed.",
     { projectCode: z.number().describe(PARAM_PROJECT_CODE) },
     async ({ projectCode }) => {
       try {
         const agents = await client.getAgents(projectCode);
-        const text = formatAgentList(
-          agents
+        const oids = await recentOids(client, projectCode);
+        const list = agents.map(
+          (a) => a.oid == null && oids.has(String(a.oname)) ? { ...a, oid: oids.get(String(a.oname)) } : a
         );
+        const text = formatAgentList(list);
         return {
           content: [
             { type: "text", text: appendNextSteps(text, "whatap_list_agents") }
@@ -16682,6 +17033,24 @@ ${text}`;
       }
     }
   );
+}
+async function recentOids(client, pcode) {
+  const out = /* @__PURE__ */ new Map();
+  try {
+    const info = await client.getProjectInfo(pcode);
+    const type = String(info.productType ?? "").toUpperCase();
+    const mql = type === "SMS" || type === "INFRA" ? "/v2/sys/server_base" : type === "APM" ? "/v2/app/act_tx/act_tx_oid" : null;
+    if (!mql) return out;
+    const etime = Date.now();
+    const rows = await client.executeMxqlPath(pcode, { stime: etime - 5 * 6e4, etime, mql, limit: 5e3 });
+    for (const r of rows) {
+      const name = r["_name_"] ?? r["oname"];
+      const oid = mql === "/v2/sys/server_base" ? r["_id_"] : r["oid"];
+      if (name != null && oid != null && !out.has(String(name))) out.set(String(name), oid);
+    }
+  } catch {
+  }
+  return out;
 }
 
 // src/utils/format-promql.ts
@@ -16735,18 +17104,40 @@ function formatPromqlResponse(data, options = {}) {
     }
     groups.get(key).push(row);
   }
-  const resultType = hasTime && groups.size > 0 ? "matrix" : hasValue ? "vector" : "scalar";
+  const onePointEach = [...groups.values()].every((r) => r.length <= 1);
+  const resultType = hasTime && groups.size > 0 && !onePointEach ? "matrix" : hasValue ? "vector" : "scalar";
   lines.push(
-    `**Result**: ${resultType} | **Series**: ${groups.size} | **Rows**: ${dataRows.length}${dataRows.length >= maxRows ? "+" : ""}`
+    `**Result**: ${resultType} | **Series**: ${groups.size} | **Rows**: ${dataRows.length}${dataRows.length >= maxRows ? "+ (limit reached, more rows exist)" : ""}`
   );
   if (queryMeta) {
     lines.push(
-      `**Period**: ${fmtTime2(queryMeta.stime)} \u2192 ${fmtTime2(queryMeta.etime)}`
+      `**Period**: ${fmtTime2(queryMeta.stime)} \u2192 ${fmtTime2(queryMeta.etime)}${kstRange(queryMeta.stime, queryMeta.etime)}`
+    );
+  }
+  const times = dataRows.map((r) => r.time).filter((t) => typeof t === "number");
+  const first = times.length ? Math.min(...times) : NaN;
+  if (queryMeta && first < queryMeta.stime - 1e3) {
+    const last = Math.max(...times);
+    lines.push(
+      `**Points span**: ${fmtTime2(first)} \u2192 ${fmtTime2(last)}${kstRange(first, last)} (set by the subquery range; the window only sets its end)`
+    );
+  }
+  if (queryMeta && onePointEach && queryMeta.etime - queryMeta.stime > 6e4) {
+    lines.push(
+      "",
+      "> **One point per series: the value at the window end**, not a series over the window. For a series, wrap the query as a subquery, e.g. `(<query>)[1h:5m]`."
+    );
+  }
+  if (dataRows.length >= maxRows) {
+    lines.push(
+      "",
+      `> **Truncated at limit ${maxRows.toLocaleString("en-US")} rows.** Series or points past it are missing; raise limit or aggregate (sum by ...).`
     );
   }
   lines.push("");
   let seriesIdx = 0;
-  const allValues = [];
+  const perSeries = Math.max(20, Math.floor(maxRows / Math.max(1, Math.min(groups.size, maxSeries))));
+  const allValues = [...groups.values()].flat().map((r) => r.value).filter((v) => typeof v === "number");
   for (const [key, rows] of groups) {
     if (seriesIdx >= maxSeries) {
       lines.push(
@@ -16760,15 +17151,14 @@ function formatPromqlResponse(data, options = {}) {
     lines.push(`### {${labelStr || "no labels"}}`, "");
     if (hasTime && hasValue) {
       lines.push("| time | value |", "| --- | --- |");
-      const shown = rows.slice(0, 20);
+      const shown = rows.slice(0, perSeries);
       for (const row of shown) {
         const t = typeof row.time === "number" && row.time > 1e12 ? fmtTime2(row.time) : String(row.time ?? "-");
         const v = typeof row.value === "number" ? fmtNum2(row.value) : String(row.value ?? "-");
         lines.push(`| ${t} | ${v} |`);
-        if (typeof row.value === "number") allValues.push(row.value);
       }
-      if (rows.length > 20) {
-        lines.push(`| ... | (${rows.length - 20} more rows) |`);
+      if (rows.length > perSeries) {
+        lines.push(`| ... | (${rows.length - perSeries} more rows; raise limit to see them) |`);
       }
     } else {
       const colKeys = Array.from(
@@ -16777,7 +17167,7 @@ function formatPromqlResponse(data, options = {}) {
       if (colKeys.length > 0) {
         lines.push(`| ${colKeys.join(" | ")} |`);
         lines.push(`| ${colKeys.map(() => "---").join(" | ")} |`);
-        for (const row of rows.slice(0, 20)) {
+        for (const row of rows.slice(0, perSeries)) {
           lines.push(
             `| ${colKeys.map((k) => fmtCell(row[k])).join(" | ")} |`
           );
@@ -16827,11 +17217,10 @@ function formatOpenMetricsList(data, projectCode) {
   }
   lines.push("");
   lines.push(
-    `**PromQL Workflow**: To create a reusable query from the metrics above:`,
+    `**PromQL Workflow**: run a metric above directly:`,
     "",
-    `\`whatap_create_promql(projectCode=${projectCode}, name="descriptive name", query="<suggested query>")\``,
+    `\`whatap_query_data(projectCode=${projectCode}, query="<suggested query>")\``,
     "",
-    `Validated queries are saved permanently \u2014 reuse with \`whatap_query_data(savedQuery="name")\`.`,
     `Common patterns: counter\u2192\`rate(m[5m])\`, gauge\u2192\`m\`, histogram\u2192\`histogram_quantile(0.95, rate(m_bucket[5m]))\``,
     ""
   );
@@ -16849,13 +17238,13 @@ function suggestPromql(name, type) {
       return name;
   }
 }
-function fmtTime2(ms) {
-  return new Date(ms).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+function fmtTime2(ms2) {
+  return new Date(ms2).toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
-function fmtNum2(n) {
-  if (Number.isInteger(n)) return String(n);
-  if (Math.abs(n) < 0.01) return n.toExponential(2);
-  return n.toFixed(2);
+function fmtNum2(n2) {
+  if (Number.isInteger(n2)) return String(n2);
+  if (Math.abs(n2) < 0.01) return n2.toExponential(2);
+  return n2.toFixed(2);
 }
 function fmtCell(v) {
   if (v === null || v === void 0) return "-";
@@ -16863,130 +17252,62 @@ function fmtCell(v) {
   return String(v);
 }
 
-// src/api/limits.ts
-var MAX_WINDOW_MS = 32 * 864e5;
-var MAX_LIMIT = 1e5;
-function checkLimit(limit) {
-  if (!Number.isInteger(limit)) {
-    throw new LocalArgumentError(`limit must be a whole number, got ${limit}.`);
-  }
-  if (limit < 1) {
-    throw new LocalArgumentError(
-      `limit must be between 1 and ${MAX_LIMIT.toLocaleString("en-US")}, got ${limit}.`
-    );
-  }
-  if (limit > MAX_LIMIT) {
-    throw new LocalArgumentError(
-      `limit ${limit.toLocaleString("en-US")} exceeds the WhaTap API maximum of ${MAX_LIMIT.toLocaleString("en-US")}. Use a smaller limit, or split the window with stime/etime and query each part.`
-    );
-  }
+// src/yard/sqlstat-group.ts
+var SUM = ["elapsed_time", "execute_count"];
+var MAX = ["elapsed_max"];
+var KEY = ["oname", "query_hash"];
+var LAST = ["datname", "usename", "client_hostname"];
+var KNOWN = /* @__PURE__ */ new Set([...SUM, ...MAX, ...KEY, ...LAST]);
+function groupSqlstat(path, raw) {
+  if (!/(^|\/)db_mysql_sqlstat_top_/.test(path)) return null;
+  const sel = raw.match(/^\s*SELECT\s*\[([^\]]*)\]\s*$/m);
+  const unfold = raw.match(/^\s*UNFOLD\s*\[[^\]]*\]\s*$/m);
+  if (!sel || !unfold) return null;
+  const cols = sel[1].split(",").map((c) => c.trim()).filter(Boolean);
+  if (!cols.every((c) => KNOWN.has(c)) || !KEY.every((k) => cols.includes(k))) return null;
+  const sum = SUM.filter((c) => cols.includes(c));
+  const max = MAX.filter((c) => cols.includes(c));
+  const last = LAST.filter((c) => cols.includes(c));
+  const steps = [
+    // datname / usename / client_hostname arrive as hashes the API does not resolve; they read as numbers, so drop them.
+    ...last.length ? [`DELETE [${last.join(", ")}]`] : [],
+    `GROUP {pk:[${KEY.join(", ")}], merge:[${[...sum, ...max].join(", ")}]}`,
+    ...sum.length ? [`UPDATE {key:[${sum.join(", ")}], value:sum}`] : [],
+    ...max.map((c) => `UPDATE {key:${c}, value:max}`)
+  ];
+  return raw.replace(unfold[0], `${unfold[0]}
+${steps.join("\n")}`);
 }
 
-// src/utils/time.ts
-var TimeArgumentError = class extends LocalArgumentError {
-};
-var UNIT_MS = {
-  s: 1e3,
-  m: 6e4,
-  h: 36e5,
-  d: 864e5,
-  w: 6048e5
-};
-function parseDuration(range) {
-  const trimmed = range.trim().toLowerCase();
-  const shortMatch = trimmed.match(/^(\d+)\s*([smhdw])$/);
-  if (shortMatch) {
-    return parseInt(shortMatch[1], 10) * UNIT_MS[shortMatch[2]];
+// src/yard/column-filter.ts
+function applyColumnFilters(raw, params) {
+  const none = { mql: raw, applied: {}, params };
+  if (!params) return none;
+  const sel = raw.match(/^[ \t]*SELECT\s*\[([^\]]*)\][ \t]*$/m);
+  if (!sel) return none;
+  const cols = new Set(sel[1].split(",").map((c) => c.trim()));
+  const applied = {};
+  const rest = {};
+  for (const [k, v] of Object.entries(params)) {
+    const name = k.replace(/^\$/, "");
+    if (cols.has(name) && !new RegExp(`\\$${name}\\b`).test(raw)) applied[name] = String(v);
+    else rest[k] = v;
   }
-  const longMatch = trimmed.match(
-    /^(?:last\s+)?(\d+)\s+(second|minute|hour|day|week)s?$/
-  );
-  if (longMatch) {
-    const amount = parseInt(longMatch[1], 10);
-    const unit = longMatch[2];
-    const unitKey = unit === "second" ? "s" : unit === "minute" ? "m" : unit === "hour" ? "h" : unit === "day" ? "d" : "w";
-    return amount * UNIT_MS[unitKey];
-  }
-  throw new TimeArgumentError(
-    `Invalid time range format: "${range}". Use formats like "5m", "1h", "7d", or "last 30 minutes". timeRange is a length only; for a past window pass stime/etime (e.g. stime="2026-05-14T09:00:00+09:00", etime="2026-05-14T10:00:00+09:00").`
-  );
+  if (Object.keys(applied).length === 0) return none;
+  const filters = Object.entries(applied).map(([c, v]) => `FILTER {key:${c}, value:${JSON.stringify(v)}}`);
+  return {
+    mql: raw.replace(sel[0], `${sel[0]}
+${filters.join("\n")}`),
+    applied,
+    params: Object.keys(rest).length ? rest : void 0
+  };
 }
-function parseTimeRange(range) {
-  const etime = Date.now();
-  return { stime: etime - parseDuration(range), etime };
-}
-function fmtSpan(ms) {
-  const d = Math.floor(ms / 864e5);
-  const h = Math.floor(ms % 864e5 / 36e5);
-  const m = Math.floor(ms % 36e5 / 6e4);
-  return [d && `${d}d`, h && `${h}h`, m && `${m}m`].filter(Boolean).join(" ") || `${ms}ms`;
-}
-function checkWindowSpan(stime, etime) {
-  const span = etime - stime;
-  if (span < MAX_WINDOW_MS) return;
-  const firstEnd = stime + MAX_WINDOW_MS - 864e5;
-  throw new TimeArgumentError(
-    `Time window is ${fmtSpan(span)}; the WhaTap API rejects a window of 32 days or more ("The maximum search period is one month"). Split it with stime/etime into parts under 32 days, e.g. stime="${iso(stime)}", etime="${iso(firstEnd)}", then continue from there.`
-  );
-}
-var ISO_WITH_OFFSET = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})$/i;
-var ISO_WITHOUT_OFFSET = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?$/;
-function parseTimePoint(value, name = "time") {
-  const v = value.trim();
-  if (/^\d{13}$/.test(v)) return parseInt(v, 10);
-  if (/^\d{10}$/.test(v)) return parseInt(v, 10) * 1e3;
-  const iso2 = v.match(ISO_WITH_OFFSET);
-  if (iso2) {
-    let offset = iso2[3].toUpperCase();
-    if (offset !== "Z" && !offset.includes(":")) {
-      offset = `${offset.slice(0, 3)}:${offset.slice(3)}`;
-    }
-    const ms = Date.parse(`${iso2[1]}T${iso2[2]}${offset}`);
-    if (!Number.isNaN(ms)) return ms;
-  }
-  if (ISO_WITHOUT_OFFSET.test(v)) {
-    throw new TimeArgumentError(
-      `${name} "${value}" has no timezone offset. Add one, e.g. "${v.includes("T") || v.includes(" ") ? v.replace(" ", "T") : `${v}T00:00:00`}+09:00" for KST or "...Z" for UTC.`
-    );
-  }
-  throw new TimeArgumentError(
-    `Invalid ${name}: "${value}". Use epoch milliseconds (e.g. "1778716800000") or ISO 8601 with offset (e.g. "2026-05-14T09:00:00+09:00").`
-  );
-}
-function iso(ms) {
-  return new Date(ms).toISOString().replace(".000Z", "Z");
-}
-function resolveTimeWindow(opts) {
-  const hasS = opts.stime !== void 0 && opts.stime.trim() !== "";
-  const hasE = opts.etime !== void 0 && opts.etime.trim() !== "";
-  if (!hasS && !hasE) {
-    const { stime: stime2, etime: etime2 } = parseTimeRange(opts.timeRange);
-    checkWindowSpan(stime2, etime2);
-    return { stime: stime2, etime: etime2, label: opts.timeRange, absolute: false };
-  }
-  let stime;
-  let etime;
-  if (hasS && hasE) {
-    stime = parseTimePoint(opts.stime, "stime");
-    etime = parseTimePoint(opts.etime, "etime");
-  } else if (hasS) {
-    stime = parseTimePoint(opts.stime, "stime");
-    etime = stime + parseDuration(opts.timeRange);
-  } else {
-    etime = parseTimePoint(opts.etime, "etime");
-    stime = etime - parseDuration(opts.timeRange);
-  }
-  if (stime >= etime) {
-    throw new TimeArgumentError(
-      `Invalid time window: stime (${iso(stime)}) must be before etime (${iso(etime)}).`
-    );
-  }
-  checkWindowSpan(stime, etime);
-  return { stime, etime, label: `${iso(stime)} \u2192 ${iso(etime)}`, absolute: true };
-}
-function requestedWindow(timeRange, stime, etime) {
-  if (!stime && !etime) return timeRange;
-  return `stime=${stime ?? "-"}, etime=${etime ?? "-"}, timeRange=${timeRange}`;
+function filterableColumns(raw, metrics = []) {
+  const sel = raw.match(/^[ \t]*SELECT\s*\[([^\]]*)\][ \t]*$/m);
+  if (!sel) return [];
+  const skip = /* @__PURE__ */ new Set(["time", ...metrics.map((m) => m.replace(/\$$/, ""))]);
+  const MEASURE = /(time|count|max|min|sum|avg|percent|pct|rate|bytes|bps|iops|_ms)$/i;
+  return sel[1].split(",").map((c) => c.trim()).filter((c) => c && !c.startsWith("$") && !skip.has(c) && !MEASURE.test(c) && !new RegExp(`\\$${c}\\b`).test(raw));
 }
 
 // src/data/mxql-comment-translations.ts
@@ -36205,10 +36526,10 @@ var CATALOG_ENTRIES = [
     "domain": "mxql/apm/stat",
     "description": "",
     "categories": [
-      "db3_stat_httpc[h1}"
+      "db3_stat_httpc{h1}"
     ],
     "baseCategories": [
-      "db3_stat_httpc[h1}"
+      "db3_stat_httpc{h1}"
     ],
     "parameters": [],
     "headerTypes": {},
@@ -46127,7 +46448,7 @@ LAST-ONLY { key: pcode }`,
   "mxql/apm/stat/error_stat": '\nCATEGORY db3_stat_error\n<% AGENT %>\nFLEXLOAD\n\nCREATE {key:tt, from:time}\nGROUP {\n	timeunit:1h, \n	merge:[count],\n	pk:[classHash,serviceHash,msg] , last:[errorSnapId,tt] \n}\nUPDATE { key: "count", value: sum }\n\n<% ORDER1 %>\n<% LIMIT1 %>\n\nDELETE time\nGROUP {\n	merge:[count],\n	pk:[classHash,serviceHash,msg] , last:[errorSnapId,tt] \n}\nUPDATE { key: "count", value: sum }\nRENAME [ [msg, msgHash]\n      ,[errorSnapId,snapSeq]\n]\n\n\nHVTEXT {hash:classHash, key:class, type:error, timefield:tt}\nHVTEXT {hash:msgHash, key:msg, type:error, timefield:tt}\nHVTEXT {hash:serviceHash, key:service, type:service, timefield:tt}\n\n<% FILTER %>\n<% ORDER2 %>\n<% LIMIT2 %>',
   "mxql/apm/stat/error_stat_1h": '\nCATEGORY db3_stat_error{h1}\n<% AGENT %>\nFLEXLOAD\nRENAME {src:time, dst:tt}\nGROUP {\n	timeunit:1h, \n	merge:[count],\n	pk:[classHash,serviceHash,msg] , last:[errorSnapId,tt] \n}\nUPDATE { key: "count", value: sum }\nRENAME [ [msg, msgHash]\n      ,[errorSnapId,snapSeq]\n]\n\nHVTEXT {hash:classHash, key:class, type:error, timefield:tt}\nHVTEXT {hash:msgHash, key:msg, type:error, timefield:tt}\nHVTEXT {hash:serviceHash, key:service, type:service, timefield:tt}\n\n<% FILTER %>\n<% ORDER2 %>\n<% LIMIT2 %>',
   "mxql/apm/stat/httpc_diff": 'CATEGORY db3_stat_httpc\n<% AGENT %>\nFLEXLOAD\n<% FILTER %>\nGROUP {timeunit:5m, merge:[httpc_count,httpc_error,httpc_time_sum], pk:[oid]}\nUPDATE { value:sum }\nCREATE { key:avg, expr:"int(httpc_time_sum/httpc_count)" }\nRENAME [ \n	[httpc_time_sum, sum],\n	[httpc_count, count],\n	[httpc_error, error]\n ]',
-  "mxql/apm/stat/httpc_diff_1h": 'CATEGORY db3_stat_httpc[h1}\n<% AGENT %>\nFLEXLOAD\n<% FILTER %>\nGROUP {timeunit:1h, merge:[httpc_count,httpc_error,httpc_time_sum], pk:[oid]}\nUPDATE { value:sum }\nCREATE { key:avg, expr:"int(httpc_time_sum/httpc_count)" }\nRENAME [ \n	[httpc_time_sum, sum],\n	[httpc_count, count],\n	[httpc_error, error]\n ]',
+  "mxql/apm/stat/httpc_diff_1h": 'CATEGORY db3_stat_httpc{h1}\n<% AGENT %>\nFLEXLOAD\n<% FILTER %>\nGROUP {timeunit:1h, merge:[httpc_count,httpc_error,httpc_time_sum], pk:[oid]}\nUPDATE { value:sum }\nCREATE { key:avg, expr:"int(httpc_time_sum/httpc_count)" }\nRENAME [ \n	[httpc_time_sum, sum],\n	[httpc_count, count],\n	[httpc_error, error]\n ]',
   "mxql/apm/stat/httpc_series": 'CATEGORY db3_stat_httpc\n<% AGENT %>\nFLEXLOAD\n<% FILTER %>\nGROUP {timeunit:5m, merge:[httpc_count,httpc_error,httpc_time_sum]}\nUPDATE { value:sum }\nCREATE { key:avg, expr:"int(httpc_time_sum/httpc_count)" }\nRENAME [ \n	[httpc_time_sum, sum],\n	[httpc_count, total],\n	[httpc_error, error]\n ]',
   "mxql/apm/stat/httpc_series_1h": 'CATEGORY db3_stat_httpc{h1}\n<% AGENT %>\nFLEXLOAD\n<% FILTER %>\nGROUP {timeunit:1h, merge:[httpc_count,httpc_error,httpc_time_sum]}\nUPDATE { value:sum }\nCREATE { key:avg, expr:"int(httpc_time_sum/httpc_count)" }\nRENAME [ \n	[httpc_time_sum, sum],\n	[httpc_count, total],\n	[httpc_error, error]\n ]',
   "mxql/apm/stat/httpc_stat": 'CATEGORY db3_stat_httpc\n<% AGENT %>\nFLEXLOAD\n\nCREATE {key:tt, from:time}\nGROUP {\n	timeunit:1h, \n	merge:[httpc_count,httpc_error, httpc_time_sum,httpc_time_sqr_sum,httpc_time_min,httpc_time_max]\n	,pk:[httpc_host_hash,httpc_url_hash,httpc_port] \n   	,last:[httpc_tx_hash,tt] \n}\n\nUPDATE { key: "httpc_time_min", value: min }\nUPDATE { key: "httpc_time_max", value: max }\nUPDATE { key: [httpc_count,httpc_error, httpc_time_sum,httpc_time_sqr_sum,httpc_time_min,httpc_time_max], value:sum}\n\n#<% ORDER1 %>\n#<% LIMIT1 %>\n\nDELETE time\nGROUP { \n   	merge:[httpc_count,httpc_error, httpc_time_sum,httpc_time_sqr_sum,httpc_time_min,httpc_time_max],\n	pk:[httpc_host_hash,httpc_url_hash,httpc_port] , last:[httpc_tx_hash,tt] \n\n}\nUPDATE { key: "httpc_time_min", value: min }\nUPDATE { key: "httpc_time_max", value: max }\nUPDATE { key: [httpc_count,httpc_error, httpc_time_sum,httpc_time_sqr_sum,httpc_time_min,httpc_time_max], value:sum}\n\nHVTEXT {hash:httpc_host_hash, key:host, type:httpc_host, timefield:tt}\nHVTEXT {hash:httpc_url_hash, key:url, type:httpc_url, timefield:tt}\nHVTEXT {hash:httpc_tx_hash, key:service, type:service, timefield:tt}\n\nRENAME [\n   [httpc_host_hash,   hostHash], \n   [httpc_url_hash,   urlHash], \n   [httpc_port,   port], \n   [httpc_tx_hash,   serviceHash], \n   [httpc_count,  total],\n   [httpc_error,  error],\n   [httpc_time_sum,  sum],\n   [httpc_time_min,  min],\n   [httpc_time_max,  max]\n]\n\nCREATE { key:avg, expr: "sum/total"}\n\n\n<% FILTER %>\n<% ORDER2 %>\n<% LIMIT2 %>',
@@ -46847,6 +47168,21 @@ function isTemplateCategory(category) {
 function decodeCategoryArg(category) {
   return category.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d))).replace(/&amp;/g, "&");
 }
+function fillMarkers(raw, values) {
+  const missing = /* @__PURE__ */ new Set();
+  const out = raw.replace(MARKER_RE, (_m, name) => {
+    const key = name.trim();
+    if (!(key in values)) {
+      missing.add(key);
+      return "";
+    }
+    return values[key];
+  });
+  if (missing.size > 0) {
+    throw new Error(`Template markers left without a value: ${[...missing].join(", ")}`);
+  }
+  return out;
+}
 
 // src/yard/paths.ts
 var PREFIX_RE = /^(?:src\/main\/resources\/|target\/classes\/)+/;
@@ -46987,7 +47323,7 @@ function fuzzyMatch(path, limit = 5) {
     }
   }
   scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, limit).map((s) => s.entry);
+  return scored.slice(0, limit).map((s2) => s2.entry);
 }
 function getPathsForCategory(category) {
   const base = category.replace(/\{[^}]+\}$/, "");
@@ -47244,7 +47580,7 @@ function suggestExecutablePaths(path, baseCategories, limit = 5) {
     scored.push({ entry, score });
   }
   scored.sort((a, b) => b.score - a.score || a.entry.path.length - b.entry.path.length);
-  return scored.slice(0, limit).map((s) => s.entry);
+  return scored.slice(0, limit).map((s2) => s2.entry);
 }
 function buildMarkerErrorResponse(path, scan, projectCode, baseCategories) {
   const alternatives = suggestExecutablePaths(path, baseCategories, 5);
@@ -47287,9 +47623,9 @@ function buildPathNotFoundResponse(path, projectCode, serverMessage) {
   const lines = [`**Error**: MXQL path "${path}" not found on the server.`];
   if (suggestions.length > 0) {
     lines.push("", "**Did you mean:**");
-    for (const s of suggestions) {
-      const desc = s.description ? ` \u2014 ${translateDescription(s.path, s.description)}` : "";
-      lines.push(`- \`${s.path}\`${desc}`);
+    for (const s2 of suggestions) {
+      const desc = s2.description ? ` \u2014 ${translateDescription(s2.path, s2.description)}` : "";
+      lines.push(`- \`${s2.path}\`${desc}`);
     }
   }
   lines.push("", `**Server message**: ${serverMessage}`);
@@ -47467,7 +47803,7 @@ function registerYardTools(server, client) {
             );
           }
           lines2.push(
-            "**Next**: Call `whatap_describe_query(path)` to see parameters and fields, or `whatap_query_data(projectCode, path)` to execute directly."
+            `**Next**: \`whatap_query_data(projectCode, path)\` to execute directly (${DESCRIBE_QUERY_HINT}).`
           );
           try {
             const omEtime = Date.now();
@@ -47536,7 +47872,7 @@ function registerYardTools(server, client) {
           }
           lines2.push(
             "",
-            "**Next**: Call `whatap_describe_query(path)` to see query details."
+            `**Next**: \`whatap_query_data(projectCode, path)\` to execute (${DESCRIBE_QUERY_HINT}).`
           );
           return {
             content: [{ type: "text", text: lines2.join("\n") }]
@@ -47551,8 +47887,8 @@ function registerYardTools(server, client) {
             "| Domain | Queries | Description |",
             "| --- | --- | --- |"
           ];
-          for (const s of summaries) {
-            lines2.push(`| ${s.domain} | ${s.count} | ${s.description} |`);
+          for (const s2 of summaries) {
+            lines2.push(`| ${s2.domain} | ${s2.count} | ${s2.description} |`);
           }
           lines2.push(
             "",
@@ -47566,7 +47902,7 @@ function registerYardTools(server, client) {
         if (entries.length === 0) {
           const hint = domain ? `No queries found in domain "${domain}".` : `No queries matching "${search}".`;
           const summaries = getDomainSummary();
-          const available = summaries.map((s) => s.domain).join(", ");
+          const available = summaries.map((s2) => s2.domain).join(", ");
           return {
             content: [
               {
@@ -47600,7 +47936,15 @@ function registerYardTools(server, client) {
   );
   server.tool(
     "whatap_describe_query",
-    'Describe a specific MXQL query path or an OpenMetrics metric in detail. Shows parameters, output fields, header types, and raw MXQL.\n\nWHEN TO CALL:\n- Only when the user asks what a query does or what fields it returns.\n- Do NOT call this as a prerequisite before whatap_query_data \u2014 just call query_data directly.\n- query_data already returns formatted results with field names and units.\n\nMXQL example: whatap_describe_query(path="v2/sys/server_base")\nOpenMetrics example: whatap_describe_query(metric="node_cpu_seconds_total", projectCode=3730)',
+    `Describe a specific MXQL query path or an OpenMetrics metric in detail. Shows parameters, output fields, header types, and raw MXQL.
+
+WHEN TO CALL:
+- When the user asks what a query does or what fields it returns.
+- Before whatap_query_data only for ${DESCRIBE_QUERY_CASES}. Otherwise do NOT call this as a prerequisite \u2014 call query_data directly.
+- query_data already returns formatted results with field names and units.
+
+MXQL example: whatap_describe_query(path="v2/sys/server_base")
+OpenMetrics example: whatap_describe_query(metric="node_cpu_seconds_total", projectCode=3730)`,
     {
       path: z.string().optional().describe(PARAM_MXQL_PATH),
       metric: z.string().optional().describe(
@@ -47664,7 +48008,7 @@ Verify the metric exists: \`whatap_data_availability(projectCode=${projectCode})
           lines.push(
             `**Suggested PromQL**: \`${suggested}\``,
             "",
-            `**Create reusable query**: \`whatap_create_promql(projectCode=${projectCode}, name="...", query="${suggested}")\``
+            `**Run it**: \`whatap_query_data(projectCode=${projectCode}, query="${suggested}")\``
           );
           return {
             content: [
@@ -47702,9 +48046,9 @@ Verify the metric exists: \`whatap_data_availability(projectCode=${projectCode})
           ];
           if (suggestions.length > 0) {
             lines2.push("", "**Did you mean:**");
-            for (const s of suggestions) {
-              const desc = s.description ? ` \u2014 ${translateDescription(s.path, s.description)}` : "";
-              lines2.push(`- \`${s.path}\`${desc}`);
+            for (const s2 of suggestions) {
+              const desc = s2.description ? ` \u2014 ${translateDescription(s2.path, s2.description)}` : "";
+              lines2.push(`- \`${s2.path}\`${desc}`);
             }
           }
           lines2.push(
@@ -47747,11 +48091,8 @@ Verify the metric exists: \`whatap_data_availability(projectCode=${projectCode})
           const hasModifiers = metadata.categories.some(
             (c) => /\{[^}]+\}/.test(c)
           );
-          if (hasModifiers) {
-            lines.push(
-              "*`{m5}` = 5-min rollup (ranges >1h), `{h1}` = 1-hour rollup (ranges >3d)*"
-            );
-          }
+          const windows = hasModifiers ? categoryWindows(metadata.raw) : void 0;
+          if (windows) lines.push(`*Reads ${windows}.*`);
           lines.push("");
         }
         if (entry.loadType !== "unknown") {
@@ -47782,6 +48123,13 @@ Verify the metric exists: \`whatap_data_availability(projectCode=${projectCode})
               ""
             );
           }
+        }
+        const filterable = metadata.raw ? filterableColumns(metadata.raw, Object.keys(metadata.headerTypes)) : [];
+        if (filterable.length > 0) {
+          lines.push(
+            `**Column filters** (server-side equality, pass as params to whatap_query_data): ${filterable.map((c) => `\`$${c}\``).join(", ")}. Example: params={"$${filterable.includes("mountPoint") ? 'mountPoint": "/' : `${filterable[0]}": "<value>`}"}`,
+            ""
+          );
         }
         if (metadata.selectFields.length > 0) {
           let fields = metadata.selectFields;
@@ -47920,15 +48268,38 @@ Verify the metric exists: \`whatap_data_availability(projectCode=${projectCode})
   );
   server.tool(
     "whatap_query_data",
-    'Execute a data query. Call this directly when you know the projectCode \u2014 no prerequisite tools needed.\n\nTHREE MODES:\n- MXQL: whatap_query_data(projectCode=X, path="v2/sys/server_base")\n- PromQL: whatap_query_data(projectCode=X, query="rate(node_cpu[5m])")\n- Saved: whatap_query_data(projectCode=X, savedQuery="CPU by Pod")\n\nCOMMON PATHS (use directly \u2014 no need to call data_availability or describe_query first):\n- Server: cpu/mem \u2192 v2/sys/server_base, disk % per mount \u2192 mxql/v2/sys/server_disk_usedPercent, net \u2192 mxql/v2/sys/server_network_io\n- APM: tps/response/error \u2192 v2/app/tps_pcode, v2/app/resp_time_pcode, v2/app/tx_error_pcode\n- APM per agent: \u2192 v2/app/tps_oid, v2/app/resp_time_oid, v2/app/act_tx/act_tx_oid\n- K8s: pods/nodes/events \u2192 v2/container/kube_pod, v2/container/kube_node, v2/container/kube_event\n- Container: \u2192 v2/container/container_stat\n- DB active sessions: \u2192 v2/db/instance_active_session\n- DB SQL stats: \u2192 db_oracle_dma_sqlstat_top_elapse, db_postgresql_sqlstat_top_elapse, db_mysql_sqlstat_top_elapse\n\nIf the path returns no data, THEN call data_availability(projectCode=X) to find the right path.\n\nPass params for MXQL queries that accept $-prefixed variables. Use the variable name as the key: params={"$oid": "12345", "$field": "gc_time"} (a bare "oid" is accepted too). Call whatap_describe_query(path) first \u2014 a query whose SELECT contains $field returns no metric column until you supply it.',
+    `Execute a data query. Call this directly when you know the projectCode \u2014 no prerequisite tools needed.
+
+THREE MODES:
+- MXQL: whatap_query_data(projectCode=X, path="v2/sys/server_base")
+- PromQL: whatap_query_data(projectCode=X, query="rate(node_cpu[5m])"). Evaluated once, at the window end: one point per series. For a series over the window, use a subquery: query="sum(rate(node_cpu[5m]))[1h:5m]"
+- Saved (only where whatap_create_promql is offered): whatap_query_data(projectCode=X, savedQuery="CPU by Pod")
+
+COMMON PATHS (use directly \u2014 no need to call data_availability or describe_query first):
+- Server: cpu/mem \u2192 v2/sys/server_base, disk % per mount \u2192 mxql/v2/sys/server_disk_usedPercent (one mount: params {"$mountPoint": "/"}), net \u2192 mxql/v2/sys/server_network_io
+- APM: tps/response/error \u2192 v2/app/tps_pcode, v2/app/resp_time_pcode, v2/app/tx_error_pcode
+- APM per agent: \u2192 v2/app/tps_oid, v2/app/resp_time_oid, v2/app/act_tx/act_tx_oid
+- K8s: pods/nodes/events \u2192 mxql/v2/container/kube_pod_stat, mxql/v2/container/kube_node_list, mxql/v2/container/kube_event
+- Container: top CPU/memory \u2192 mxql/v2/container/container_cpu_top5, mxql/v2/container/container_mem_top5
+- DB (MySQL) sessions and counters: \u2192 mxql/v2/db/db_mysql_counter_perf
+- DB SQL stats: \u2192 mxql/v2/db/db_mysql_sqlstat_top_elapse, mxql/v2/db/db_postgresql_sqlstat_top_elapse, mxql/v2/db/db_oracle_dma_sqlstat_top_elapse
+- Which transactions or SQL were slow, with names: \u2192 whatap_transaction_summary. Which errors: \u2192 whatap_error_summary
+
+If the path returns no data, THEN call data_availability(projectCode=X) to find the right path.
+
+One server or agent by name: params={"$oname": "<name>"} on queries that return an oname column (e.g. server disk); otherwise get its OID from whatap_list_agents and pass params={"$oid": "<oid>"}.
+
+Pass params for MXQL queries that accept $-prefixed variables. Use the variable name as the key: params={"$oid": "12345", "$field": "gc_time"} on mxql/v2/app/app_gc (a bare "oid" is accepted too). A param named after one of the query's columns filters rows on the server by equality, e.g. params={"$oname": "web-01", "$mountPoint": "/"} on mxql/v2/sys/server_disk_usedPercent. Skip whatap_describe_query except for ${DESCRIBE_QUERY_CASES}. COMMON PATHS need no describe_query.
+
+Table times are UTC (KST = UTC+9); the Period line repeats the window in KST.`,
     {
       projectCode: z.number().describe(PARAM_PROJECT_CODE),
       path: z.string().optional().describe(PARAM_MXQL_PATH),
       query: z.string().optional().describe(
-        'PromQL expression to execute (e.g., "rate(node_cpu_seconds_total[5m])"). For reusable queries, use whatap_create_promql first.'
+        'PromQL expression to execute (e.g., "rate(node_cpu_seconds_total[5m])"). Evaluated at the window end only; wrap it as expr[<window>:<step>] (e.g. [1h:5m]) for a series over the window.'
       ),
       savedQuery: z.string().optional().describe(
-        'Name of a saved PromQL query (created with whatap_create_promql). Example: "CPU by Pod"'
+        'Name of a saved PromQL query (created with whatap_create_promql, where that tool is offered). Example: "CPU by Pod"'
       ),
       timeRange: z.string().default("5m").describe(PARAM_TIME_RANGE_OPTIONAL),
       stime: z.string().optional().describe(PARAM_STIME),
@@ -47936,9 +48307,15 @@ Verify the metric exists: \`whatap_data_availability(projectCode=${projectCode})
       params: z.record(z.string()).optional().describe(
         'Query parameters for MXQL $-prefixed variables. Example: {"oid": "12345", "okind": "myApp"}'
       ),
-      limit: z.number().default(100).describe("Maximum rows to return (default: 100, 1 to 100,000).")
+      limit: z.number().default(100).describe("Maximum rows to return (default: 100, 1 to 100,000). Server metrics come every 5 s, so 20 minutes of one series is 240 rows: raise limit or use downsample. With downsample, the rows shown after bucketing."),
+      downsample: z.string().optional().describe(
+        'MXQL time series only: bucket the rows into intervals per entity, e.g. "1m", "5m", "1h". Each metric becomes the bucket average with <metric>_min and <metric>_max, plus samples. Fetches up to 100,000 raw rows for the window, so an hour or a day reads whole instead of its first minutes. Use it for any window longer than a few minutes, e.g. downsample="1m" for 1h. Longer windows come back as server rollups (server metrics: 5-minute records past 1h, hourly past 3d; APM counters: 5-minute past 6h; describe_query shows the windows of each query), so a bucket at or below that size has no effect, e.g. use "15m" or more for 6h of disk.'
+      ),
+      fullTable: z.boolean().optional().describe(
+        "For programs that parse the result, not for reading: skip the 60,000-character table cap. A large window can return megabytes."
+      )
     },
-    async ({ projectCode, path, query, savedQuery, timeRange, stime: stimeArg, etime: etimeArg, params, limit }) => {
+    async ({ projectCode, path, query, savedQuery, timeRange, stime: stimeArg, etime: etimeArg, params, limit, downsample, fullTable }) => {
       try {
         checkLimit(limit);
       } catch (err) {
@@ -47961,7 +48338,7 @@ Verify the metric exists: \`whatap_data_availability(projectCode=${projectCode})
 
 **Available saved queries**: ${list}
 
-Create new queries with \`whatap_create_promql\`.`
+Run the PromQL directly with \`query=\`, or save it with \`whatap_create_promql\` where that tool is offered.`
               }
             ],
             isError: true
@@ -48059,8 +48436,17 @@ Create new queries with \`whatap_create_promql\`.`
           stime: stimeArg,
           etime: etimeArg
         });
-        const catalogInfo = describeMql(path);
-        const rawMxql = catalogInfo?.raw;
+        const bucketMs = downsample ? parseDuration(downsample) : 0;
+        if (downsample && bucketMs < 5e3) {
+          throw new TimeArgumentError(`downsample "${downsample}" is below the 5s collection interval.`);
+        }
+        const fetchLimit = bucketMs ? MAX_LIMIT : limit;
+        const prefixed = describeMql(`mxql/${path.replace(/^\//, "")}`);
+        const catalogInfo = describeMql(path) ?? (prefixed?.raw && !scanMarkers(prefixed.raw).hasMarkers ? prefixed : null);
+        const sqlstatGrouped = catalogInfo?.raw ? groupSqlstat(path, catalogInfo.raw) : null;
+        const colFilter = applyColumnFilters(sqlstatGrouped ?? catalogInfo?.raw ?? "", params);
+        const rawMxql = catalogInfo?.raw ? colFilter.mql : void 0;
+        const queryParams = catalogInfo?.raw ? colFilter.params : params;
         if (rawMxql) {
           const scan = scanMarkers(rawMxql);
           if (scan.hasMarkers) {
@@ -48083,21 +48469,21 @@ Create new queries with \`whatap_create_promql\`.`
           param: params,
           stime,
           etime,
-          limit,
+          limit: fetchLimit,
           pageKey: MXQL_PAGE_KEY
         };
-        const result = usingText ? await client.executeMxqlText(projectCode, {
+        let result = usingText ? await client.executeMxqlText(projectCode, {
           stime,
           etime,
           mql: sentMql,
-          limit,
-          param: params
+          limit: fetchLimit,
+          param: queryParams
         }) : await client.executeMxqlPath(projectCode, {
           stime,
           etime,
           mql: sentMql,
-          limit,
-          param: params
+          limit: fetchLimit,
+          param: queryParams
         });
         const rawRowCount = Array.isArray(result) ? result.length : 0;
         const serverError = extractServerError(result);
@@ -48155,7 +48541,69 @@ Create new queries with \`whatap_create_promql\`.`
           rawMxql: catalogInfo?.raw
         });
         const baseCategory = catalogInfo?.entry.baseCategories[0];
+        const notes = [];
+        const uses = (name) => !!rawMxql && new RegExp(`\\$${name}\\b`).test(rawMxql);
+        const oidParam = params?.["$oid"] ?? params?.["oid"];
+        const filtered = [...oidParam && uses("oid") ? [["oid", oidParam]] : [], ...Object.entries(colFilter.applied)];
+        if (rawMxql && filtered.length) {
+          notes.push(`> **Filtered on the server**: ${filtered.map(([c, v]) => `\`${c}\` = "${v}"`).join(", ")}.`);
+        }
+        const unused = rawMxql ? Object.keys(queryParams ?? {}).map((k) => k.replace(/^\$/, "")).filter((n2) => !uses(n2)) : [];
+        if (unused.length) {
+          notes.push(
+            `> **Not applied**: ${unused.map((n2) => `\`$${n2}\``).join(", ")} is neither a variable nor a column of this query, so it did not narrow the rows. whatap_describe_query lists what a query takes.`
+          );
+        }
+        const rowsIn = Array.isArray(result) ? result : [];
+        const spacing = recordSpacing(rowsIn) ?? (rowsIn.some((r) => typeof r["time"] === "number") ? expectedSpacing(catalogInfo?.raw, etime - stime) : void 0);
+        const grainToken = querySem.grain.match(/\b(\d+[smhd]) bucket\b/)?.[1];
+        const grainMs = grainToken ? parseDuration(grainToken) : void 0;
+        if (spacing && grainMs && spacing > grainMs) {
+          const rec = spacingLabel(spacing);
+          querySem.grain = querySem.grain.replace(/\b\d+[smhd] bucket\b/, `${rec} bucket (server rollup)`);
+          const rawWindow = rawWindowOf(catalogInfo?.raw);
+          const only = onlyRollup(catalogInfo?.raw);
+          notes.push(
+            `> **The server returned ${rec} records for this window**, not ${spacingLabel(grainMs)} samples` + (only ? `: this query reads only \`{${only}}\` rollup records, at any window.` : rawWindow ? `: this query reads ${spacingLabel(grainMs)} data only for windows up to ${rawWindow}.` : " (long windows read rollups).") + ` Peaks shorter than one record are averaged away${bucketMs ? ", and `_min` / `_max` are ranges of those records" : ""}` + (only ? "." : `; for exact peaks, query a window of at most ${rawWindow ?? "an hour"}.`) + (bucketMs && bucketMs <= spacing ? ` downsample="${downsample}" therefore had no effect: buckets are not larger than one record; use a larger bucket or a shorter window.` : "")
+          );
+        }
+        if (sqlstatGrouped) {
+          notes.push(
+            "> **Summed per statement over the window** (oname + query_hash), as the console's Top SQL screen does: `elapsed_time` and `execute_count` are totals, `elapsed_max` the largest single value. The catalog query alone returns one row per collection interval. `datname` / `usename` / `client_hostname` are left out: this API returns them as unresolved hashes."
+          );
+        }
+        if (bucketMs && Array.isArray(result)) {
+          const raw = result;
+          const ds = downsampleRows(raw, bucketMs, raw.filter((r) => !r["_head_"] && !r["error"]).length >= MAX_LIMIT);
+          if (!ds) {
+            notes.push(`> downsample="${downsample}" was not applied: these rows have no time column or no numeric metric.`);
+          } else {
+            result = ds.rows;
+            if (!(spacing && bucketMs <= spacing)) {
+              querySem.grain = querySem.grain.replace(
+                /\b(\S+) bucket(?: \(server rollup\))?/,
+                (_m, rec) => `${spacingLabel(bucketMs)} bucket (downsampled from ${rec} records)`
+              );
+            }
+            notes.push(
+              `> **Downsampled** ${ds.inputRows.toLocaleString("en-US")} raw rows into ${downsample} buckets per entity: ${ds.metrics.map((m) => `\`${m}\``).join(", ")} is the bucket average, \`<metric>_min\` / \`<metric>_max\` its range, \`samples\` the raw rows in the bucket. Rows counts buckets. Buckets align to the clock, so the first and last can cover part of a bucket (fewer samples).`
+            );
+            if (bucketMs >= 864e5) {
+              notes.push("> Buckets are aligned to UTC: a 1-day bucket runs 00:00\u201324:00 UTC (09:00\u201309:00 KST).");
+            }
+            if (ds.cutAt !== void 0) {
+              const at = new Date(ds.cutAt).toISOString().replace(".000Z", "Z");
+              notes.push(
+                `> **Raw rows hit the ${MAX_LIMIT.toLocaleString("en-US")}-row cap** at ${new Date(ds.lastTime).toISOString()}${kstAt(ds.lastTime)}. Buckets from ${at}${kstAt(ds.cutAt)} on are not shown (the one in progress was partial). Continue with stime="${at}" (same etime), or narrow the query ($oid).`
+              );
+            }
+          }
+        }
         const text = formatMxqlResponse(result, {
+          notes,
+          downsampled: !!bucketMs,
+          recordMs: spacing && grainMs && spacing > grainMs ? spacing : grainMs,
+          maxTableChars: fullTable ? Infinity : void 0,
           title: path,
           maxRows: limit,
           queryMeta: { stime, etime },
@@ -48172,14 +48620,14 @@ Create new queries with \`whatap_create_promql\`.`
         };
       } catch (err) {
         const errMsg = err.message ?? String(err);
-        if (errMsg.includes("not found") || errMsg.includes("404")) {
+        if (!(err instanceof TimeArgumentError) && (errMsg.includes("not found") || errMsg.includes("(404)"))) {
           const suggestions = fuzzyMatch(path, 5);
           const lines = [`**Error**: MXQL path "${path}" not found on the server.`];
           if (suggestions.length > 0) {
             lines.push("", "**Did you mean:**");
-            for (const s of suggestions) {
-              const desc = s.description ? ` \u2014 ${translateDescription(s.path, s.description)}` : "";
-              lines.push(`- \`${s.path}\`${desc}`);
+            for (const s2 of suggestions) {
+              const desc = s2.description ? ` \u2014 ${translateDescription(s2.path, s2.description)}` : "";
+              lines.push(`- \`${s2.path}\`${desc}`);
             }
           }
           lines.push("", `Use \`whatap_data_availability(projectCode=${projectCode})\` to see available paths.`);
@@ -48224,16 +48672,16 @@ function computeStats(values) {
     min: Math.min(...values)
   };
 }
-function fmtMs(ms) {
-  if (ms >= 1e3) return `${(ms / 1e3).toFixed(1)}s`;
-  return `${Math.round(ms)}ms`;
+function fmtMs(ms2) {
+  if (ms2 >= 1e3) return `${(ms2 / 1e3).toFixed(1)}s`;
+  return `${Math.round(ms2)}ms`;
 }
 function num(row, field) {
   const v = row[field];
   if (typeof v === "number") return v;
   if (typeof v === "string") {
-    const n = parseFloat(v);
-    return isNaN(n) ? 0 : n;
+    const n2 = parseFloat(v);
+    return isNaN(n2) ? 0 : n2;
   }
   return 0;
 }
@@ -48251,6 +48699,24 @@ var ERROR_RATE_THRESHOLD = {
   medium: 0.05,
   high: 0.02
 };
+var SPIKE_RATIO = { low: 4, medium: 3, high: 2 };
+var SPIKE_FLOOR_MS = { low: 2e3, medium: 1e3, high: 500 };
+function interval(rows) {
+  const t = rows.map((r) => num(r, "time")).filter((x) => x > 0).sort((a, b) => a - b);
+  let gap = Infinity;
+  for (let i = 1; i < t.length; i++) if (t[i] > t[i - 1]) gap = Math.min(gap, t[i] - t[i - 1]);
+  return Number.isFinite(gap) ? gap : 5e3;
+}
+function peakWindow(values, w) {
+  let best = { peak: -Infinity, at: 0 };
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i];
+    if (i >= w) sum -= values[i - w];
+    if (i >= w - 1 && sum / w > best.peak) best = { peak: sum / w, at: i - w + 1 };
+  }
+  return best;
+}
 var ACTIVE_TX_8_THRESHOLD = {
   low: 20,
   medium: 10,
@@ -48260,7 +48726,7 @@ function analyzeApmAnomalies(tpsRows, respRows, errRows, actTxRows, sensitivity)
   const factor = SENSITIVITY_FACTOR[sensitivity] ?? 2;
   const errThreshold = ERROR_RATE_THRESHOLD[sensitivity] ?? 0.05;
   const actTxThreshold = ACTIVE_TX_8_THRESHOLD[sensitivity] ?? 10;
-  const oidKey = (r) => String(r["oid"] ?? "unknown");
+  const oidKey = (r) => String(r["_name_"] ?? r["oname"] ?? r["oid"] ?? "unknown");
   const tpsByOid = groupBy(tpsRows, oidKey);
   const respByOid = groupBy(respRows, oidKey);
   const errByOid = groupBy(errRows, oidKey);
@@ -48278,25 +48744,34 @@ function analyzeApmAnomalies(tpsRows, respRows, errRows, actTxRows, sensitivity)
     const resp = respByOid.get(oid) ?? [];
     const err = errByOid.get(oid) ?? [];
     const actTx = actTxByOid.get(oid) ?? [];
-    const oname = str(tps[0] ?? resp[0] ?? err[0] ?? actTx[0] ?? {}, "oname") || oid;
+    const oname = oid;
+    const realOid = [...resp, ...actTx, ...tps, ...err].map((r) => str(r, "oid")).find((v) => v !== "") || "-";
     const tpsValues = tps.map((r) => num(r, "tps"));
     const tpsStats = computeStats(tpsValues);
-    const respValues = resp.map((r) => num(r, "resp_time"));
+    const respSorted = [...resp].sort((a, b) => num(a, "time") - num(b, "time"));
+    const respValues = respSorted.map((r) => num(r, "resp_time"));
     const respStats = computeStats(respValues);
     const errValues = err.map((r) => num(r, "tx_error"));
     const totalErrors = errValues.reduce((a, b) => a + b, 0);
-    const activeTx8Values = actTx.map((r) => num(r, "active_tx_8"));
+    const activeTx8Values = actTx.map((r) => num(r, "act8" in r ? "act8" : "active_tx_8"));
     const maxActiveTx8 = activeTx8Values.length > 0 ? Math.max(...activeTx8Values) : 0;
     const anomalies = [];
-    if (respStats.stddev > 0 && respStats.max > respStats.mean + factor * respStats.stddev) {
-      const sigma = (respStats.max - respStats.mean) / respStats.stddev;
-      anomalies.push({
-        type: "Latency spike",
-        description: `peak ${fmtMs(respStats.max)} (avg ${fmtMs(respStats.mean)}, +${sigma.toFixed(1)}\u03C3)`,
-        score: sigma
-      });
+    if (respValues.length > 0) {
+      const w = Math.max(1, Math.round(6e4 / interval(respSorted)));
+      const { peak, at } = peakWindow(respValues, Math.min(w, respValues.length));
+      const median = [...respValues].sort((a, b) => a - b)[Math.floor(respValues.length / 2)];
+      const ratio = SPIKE_RATIO[sensitivity] ?? 3;
+      if (peak >= (SPIKE_FLOOR_MS[sensitivity] ?? 1e3) && peak > ratio * Math.max(median, 1)) {
+        const t = num(respSorted[at], "time");
+        const when = new Date(t).toISOString().replace(".000Z", "Z") + kstAt(t);
+        anomalies.push({
+          type: "Latency spike",
+          description: `1-min average ${fmtMs(peak)} from ${when} (${median < 1 ? "median under 1ms" : `median ${fmtMs(median)}, ${(peak / median).toFixed(1)}\xD7`}; max sample ${fmtMs(respStats.max)})`,
+          score: peak / Math.max(median, 1)
+        });
+      }
     }
-    const expectedTxCount = tpsValues.reduce((a, b) => a + b, 0);
+    const expectedTxCount = tpsValues.reduce((a, b) => a + b, 0) * (interval(tps) / 1e3);
     const errorRate = expectedTxCount > 0 ? totalErrors / expectedTxCount : 0;
     if (totalErrors > 0 && errorRate > errThreshold) {
       anomalies.push({
@@ -48318,14 +48793,14 @@ function analyzeApmAnomalies(tpsRows, respRows, errRows, actTxRows, sensitivity)
         const sigma = (tpsStats.mean - latest) / tpsStats.stddev;
         anomalies.push({
           type: "TPS drop",
-          description: `current ${latest.toFixed(1)} TPS (avg ${tpsStats.mean.toFixed(1)} TPS)`,
+          description: `${latest.toFixed(1)} TPS at the window end (avg ${tpsStats.mean.toFixed(1)} TPS)`,
           score: sigma
         });
       }
     }
     const totalScore = anomalies.reduce((a, f) => a + f.score, 0);
     summaries.push({
-      oid,
+      oid: realOid,
       oname,
       tpsAvg: tpsStats.mean,
       tpsMax: tpsStats.max,
@@ -48390,7 +48865,7 @@ function registerMeshTools(server, client) {
           stime: stimeArg,
           etime: etimeArg
         });
-        const base = { stime, etime, limit: 200 };
+        const base = { stime, etime, limit: MAX_LIMIT };
         const SUB_QUERIES = [
           "/v2/app/tps_oid",
           "/v2/app/resp_time_oid",
@@ -48403,19 +48878,19 @@ function registerMeshTools(server, client) {
           )
         );
         const subQueryNotes = [];
-        const resolved = settled.map((s, i) => {
-          if (s.status === "rejected") {
+        const resolved = settled.map((s2, i) => {
+          if (s2.status === "rejected") {
             subQueryNotes.push(
-              `\`${SUB_QUERIES[i]}\` failed: ${s.reason?.message ?? String(s.reason)}`
+              `\`${SUB_QUERIES[i]}\` failed: ${s2.reason?.message ?? String(s2.reason)}`
             );
             return [];
           }
-          const serverError = extractServerError(s.value);
+          const serverError = extractServerError(s2.value);
           if (serverError !== null) {
             subQueryNotes.push(`\`${SUB_QUERIES[i]}\` server error: ${serverError}`);
             return [];
           }
-          return s.value;
+          return s2.value;
         });
         if (subQueryNotes.length === SUB_QUERIES.length) {
           return buildServerErrorResponse({
@@ -48430,6 +48905,13 @@ function registerMeshTools(server, client) {
         const respRows = cleanMxqlRows(respData);
         const errRows = cleanMxqlRows(errData);
         const actTxRows = cleanMxqlRows(actTxData);
+        [tpsRows, respRows, errRows].forEach((rows, i) => {
+          if (rows.length < MAX_LIMIT) return;
+          const last = Math.max(...rows.map((r) => num(r, "time")));
+          subQueryNotes.push(
+            `\`${SUB_QUERIES[i]}\` hit the ${MAX_LIMIT.toLocaleString("en-US")}-row cap and covers only up to ${new Date(last).toISOString()}${kstAt(last)}; shorten the window for the rest`
+          );
+        });
         const totalRows = tpsRows.length + respRows.length + errRows.length + actTxRows.length;
         if (totalRows === 0) {
           return {
@@ -48441,7 +48923,7 @@ function registerMeshTools(server, client) {
 **No rows returned by any of the 4 APM sub-queries.** The server reported no error for them, so this is not evidence that the project is not an APM project or that no agents are running.
 
 ` + (subQueryNotes.length > 0 ? `**Sub-query notes:**
-${subQueryNotes.map((n) => `- ${n}`).join("\n")}
+${subQueryNotes.map((n2) => `- ${n2}`).join("\n")}
 
 ` : "") + `**To narrow it down:**
 - Verify project type: \`whatap_project_info(projectCode=${projectCode})\`
@@ -48458,19 +48940,19 @@ ${subQueryNotes.map((n) => `- ${n}`).join("\n")}
           actTxRows,
           sensitivity
         );
-        const anomalyAgents = summaries.filter((s) => s.anomalies.length > 0);
+        const anomalyAgents = summaries.filter((s2) => s2.anomalies.length > 0);
         const lines = [
           `## APM Anomaly Detection \u2014 Project ${projectCode}`,
           "",
-          `**Period**: ${absolute ? windowLabel : `last ${timeRange}`} | **Sensitivity**: ${sensitivity} | **Agents analyzed**: ${summaries.length}`,
+          `**Period**: ${absolute ? windowLabel : `last ${timeRange}`}${kstRange(stime, etime)} | **Sensitivity**: ${sensitivity} | **Agents analyzed**: ${summaries.length}`,
           ""
         ];
         if (subQueryNotes.length > 0) {
           lines.push(
-            `> **Partial result \u2014 ${subQueryNotes.length} of ${SUB_QUERIES.length} sub-queries did not return data:**`,
-            ...subQueryNotes.map((n) => `> - ${n}`),
+            `> **Partial result \u2014 ${subQueryNotes.length} sub-query note(s):**`,
+            ...subQueryNotes.map((n2) => `> - ${n2}`),
             ">",
-            "> Metrics from the failed sub-queries are missing below; absent values are not measurements.",
+            "> Metrics from failed or capped sub-queries are missing or partial below; absent values are not measurements.",
             ""
           );
         }
@@ -48499,10 +48981,10 @@ ${subQueryNotes.map((n) => `- ${n}`).join("\n")}
           "| Agent | TPS (avg) | Resp Time (avg/max) | Errors | Active TX (>8s) |",
           "| --- | --- | --- | --- | --- |"
         );
-        for (const s of summaries) {
-          const respCol = s.respTimeAvg > 0 ? `${fmtMs(s.respTimeAvg)} / ${fmtMs(s.respTimeMax)}` : "\u2014";
+        for (const s2 of summaries) {
+          const respCol = s2.respTimeAvg > 0 ? `${fmtMs(s2.respTimeAvg)} / ${fmtMs(s2.respTimeMax)}` : "\u2014";
           lines.push(
-            `| ${s.oname} | ${s.tpsAvg.toFixed(1)} | ${respCol} | ${s.totalErrors} | ${s.activeTx8} |`
+            `| ${s2.oname} | ${s2.tpsAvg.toFixed(1)} | ${respCol} | ${s2.totalErrors} | ${s2.activeTx8} |`
           );
         }
         const text = appendNextSteps(lines.join("\n"), "whatap_apm_anomaly");
@@ -48572,7 +49054,7 @@ ${subQueryNotes.map((n) => `- ${n}`).join("\n")}
 - The project may not have an NPM agent installed.
 - No network traffic may have been captured in this window.
 
-Executed (server-expanded path): \`${TOPOLOGY_MQL}\` | window ${stime} \u2192 ${etime}
+Executed (server-expanded path): \`${TOPOLOGY_MQL}\` | window ${new Date(stime).toISOString()} \u2192 ${new Date(etime).toISOString()}${kstRange(stime, etime)}
 
 **To narrow it down:**
 - Verify project type: \`whatap_project_info(projectCode=${projectCode})\`
@@ -48588,7 +49070,7 @@ Executed (server-expanded path): \`${TOPOLOGY_MQL}\` | window ${stime} \u2192 ${
         const lines = [
           `## Service Topology \u2014 Project ${projectCode}`,
           "",
-          `**Period**: ${absolute ? windowLabel : `last ${timeRange}`} | **Services**: ${serviceNames.size} | **Connections**: ${edges.length} | **Total Calls**: ${totalCalls.toLocaleString()}`,
+          `**Period**: ${absolute ? windowLabel : `last ${timeRange}`}${kstRange(stime, etime)} | **Services**: ${serviceNames.size} | **Connections**: ${edges.length} | **Total Calls**: ${totalCalls.toLocaleString()}`,
           ""
         ];
         if (bottlenecks.length > 0) {
@@ -48634,9 +49116,9 @@ Executed (server-expanded path): \`${TOPOLOGY_MQL}\` | window ${stime} \u2192 ${
         if (topServices.length > 0) {
           lines.push("", "### Top Services by Outbound Traffic", "");
           let rank = 1;
-          for (const [name, count] of topServices) {
+          for (const [name, count2] of topServices) {
             lines.push(
-              `${rank}. ${name} \u2014 ${count.toLocaleString()} outbound calls`
+              `${rank}. ${name} \u2014 ${count2.toLocaleString()} outbound calls`
             );
             rank++;
           }
@@ -49639,7 +50121,7 @@ Example with OS: whatap_install_agent(projectCode=38, os="debian")`,
           client.getProjectAccess(projectCode)
         ]);
         const platform = (projectInfo.platform ?? "unknown").toUpperCase();
-        const serverHost = access.whatap_server.map((s) => s.host).join("/");
+        const serverHost = access.whatap_server.map((s2) => s2.host).join("/");
         const serverPort = String(access.whatap_server[0]?.port ?? 6600);
         const vars = {
           accesskey: access.accesskey,
@@ -49657,8 +50139,8 @@ Example with OS: whatap_install_agent(projectCode=38, os="debian")`,
           "",
           `- **accesskey**: \`${access.accesskey}\``
         ];
-        for (const s of access.whatap_server) {
-          lines.push(`- **server**: \`${s.host}:${s.port}\``);
+        for (const s2 of access.whatap_server) {
+          lines.push(`- **server**: \`${s2.host}:${s2.port}\``);
         }
         lines.push("");
         const guide = getInstallGuide(platform);
@@ -49731,6 +50213,482 @@ Example with OS: whatap_install_agent(projectCode=38, os="debian")`,
   );
 }
 
+// src/yard/stat-adaptors.ts
+var STAT_TIMEOUT_MS = 9e4;
+var GROUP_CAP = 1e4;
+var HOURLY_FROM_MS = 864e5 - 5e3;
+function isHourlyWindow(stime, etime) {
+  return etime - stime >= HOURLY_FROM_MS;
+}
+function template(path) {
+  const raw = CATALOG_RAW[path];
+  if (!raw) throw new Error(`Stat template not in catalog: ${path}`);
+  return raw;
+}
+var PROJECT_AGENT = "";
+function errorStatQuery(stime, etime, limit) {
+  const path = isHourlyWindow(stime, etime) ? "mxql/apm/stat/error_stat_1h" : "mxql/apm/stat/error_stat";
+  const order = "count";
+  const mql = fillMarkers(template(path), {
+    FILTER: "",
+    AGENT: PROJECT_AGENT,
+    ORDER1: `ORDER {key:${order}, sort:desc}`,
+    ORDER2: `ORDER {key:${order}, sort:desc}`,
+    LIMIT1: `LIMIT {everytime:${GROUP_CAP}}`,
+    LIMIT2: `LIMIT ${limit}`
+  });
+  return { path, mql };
+}
+function httpcStatQuery(stime, etime, limit) {
+  const path = isHourlyWindow(stime, etime) ? "mxql/apm/stat/httpc_stat_1h" : "mxql/apm/stat/httpc_stat";
+  const order = "error";
+  const mql = fillMarkers(template(path), {
+    FILTER: "",
+    AGENT: PROJECT_AGENT,
+    ORDER1: `ORDER {key:${order}, sort:desc}`,
+    // The adaptor orders by one key; ties on error (often all 0) then fall in
+    // arbitrary order, so calls break them here.
+    ORDER2: `ORDER {key:[${order},total], sort:[desc,desc]}`,
+    LIMIT1: `LIMIT {everytime:${GROUP_CAP}}`,
+    LIMIT2: `LIMIT ${limit}`
+  });
+  return { path, mql };
+}
+function coverageOf(statMql, field) {
+  const lines = statMql.split("\n");
+  const cut = lines.findIndex((l) => l.trim().startsWith("HVTEXT"));
+  const head = (cut >= 0 ? lines.slice(0, cut) : lines).join("\n");
+  return [
+    head,
+    'CREATE {key:one, expr:"1"}',
+    "DELETE time",
+    `GROUP {pk:[one], merge:[${field}]}`,
+    `UPDATE {key:${field}, value:sum}`
+  ].join("\n");
+}
+function errorClassTotalsMql(stime, etime) {
+  const category = isHourlyWindow(stime, etime) ? "db3_stat_error{h1}" : "db3_stat_error";
+  return [
+    `CATEGORY ${category}`,
+    "FLEXLOAD",
+    "CREATE {key:tt, from:time}",
+    "GROUP {timeunit:1h, merge:[count], pk:[classHash], last:[tt]}",
+    'UPDATE {key:"count", value:sum}',
+    "DELETE time",
+    "GROUP {merge:[count], pk:[classHash], last:[tt]}",
+    'UPDATE {key:"count", value:sum}',
+    "ORDER {key:count, sort:desc}",
+    "HVTEXT {hash:classHash, key:class, type:error, timefield:tt}"
+  ].join("\n");
+}
+var TX_ORDER = {
+  time: ["tx_time_sum", "timeSum"],
+  count: ["tx_count", "count"],
+  error: ["tx_error", "error"],
+  max: ["tx_time_max", "timeMax"]
+};
+var SQL_ORDER = {
+  time: ["sql_time_sum", "timeSum"],
+  count: ["sql_count", "countTotal"],
+  error: ["sql_error", "countError"],
+  max: ["sql_time_max", "timeMax"]
+};
+function rankedStatQuery(base, order, stime, etime, limit) {
+  const path = isHourlyWindow(stime, etime) ? `${base}_1h` : base;
+  const mql = fillMarkers(template(path), {
+    FILTER: "",
+    AGENT: PROJECT_AGENT,
+    ORDER1: `ORDER {key:${order[0]}, sort:desc}`,
+    ORDER2: `ORDER {key:${order[1]}, sort:desc}`,
+    LIMIT1: `LIMIT {everytime:${GROUP_CAP}}`,
+    LIMIT2: `LIMIT ${limit}`
+  });
+  return { path, mql };
+}
+function transactionStatQuery(stime, etime, limit, order = "time") {
+  return rankedStatQuery("mxql/apm/stat/transaction_stat", TX_ORDER[order], stime, etime, limit);
+}
+function sqlStatQuery(stime, etime, limit, order = "time") {
+  return rankedStatQuery("mxql/apm/stat/sql_stat", SQL_ORDER[order], stime, etime, limit);
+}
+function statTotalMql(stime, etime, kind) {
+  const category = `db3_stat_${kind}${isHourlyWindow(stime, etime) ? "{h1}" : ""}`;
+  const field = kind === "tx" ? "tx_count" : "sql_count";
+  return [
+    `CATEGORY ${category}`,
+    "FLEXLOAD",
+    'CREATE {key:one, expr:"1"}',
+    "DELETE time",
+    `GROUP {pk:[one], merge:[${field}]}`,
+    `UPDATE {key:${field}, value:sum}`
+  ].join("\n");
+}
+
+// src/tools/errors.ts
+var STACK_SCAN = 50;
+var CONCURRENCY = 3;
+var ERRORSNAP_LINE = "ERRORSNAP {snap:snapSeq, key:stack, timefield:tt}";
+function lastSeenColumn(hourly) {
+  return hourly ? { header: "Last hour (UTC)", note: "Last hour is the start, in UTC (KST = UTC+9), of the last hour the row occurred in (windows of a day or more read hourly statistics)." } : { header: "Last 5 min (UTC)", note: "Last 5 min is the start, in UTC (KST = UTC+9), of the last 5-minute interval the row occurred in (windows under a day read 5-minute statistics)." };
+}
+function n(row, key) {
+  const v = row[key];
+  const x = typeof v === "number" ? v : typeof v === "string" ? parseFloat(v) : NaN;
+  return Number.isFinite(x) ? x : 0;
+}
+function s(row, key) {
+  const v = row[key];
+  return typeof v === "string" ? v : "";
+}
+function cell(text, max = 120) {
+  const t = text.replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
+  return t.length > max ? t.slice(0, max - 1) + "\u2026" : t;
+}
+function iso2(ms2) {
+  return ms2 > 0 ? new Date(ms2).toISOString().replace(".000Z", "Z") : "-";
+}
+function readCoverage(rows, field) {
+  const r = rows.find((x) => x && typeof x === "object" && "one" in x);
+  if (!r) return null;
+  return { groups: n(r, "_rows_"), covered: Math.round(n(r, field)) };
+}
+function coverageNote(cov, exactTotal) {
+  if (!cov) return "Coverage check returned no row; the table may be incomplete.";
+  const short = exactTotal !== null ? cov.covered < Math.round(exactTotal) : cov.groups >= GROUP_CAP;
+  if (!short) return null;
+  const of = exactTotal !== null ? ` of ${Math.round(exactTotal).toLocaleString()}` : "";
+  const missing = exactTotal ? (exactTotal - cov.covered) / exactTotal : null;
+  const share = missing !== null ? `, ${(missing * 100).toFixed(missing < 1e-3 ? 2 : 1)}% missing` : "";
+  const advice = missing !== null && missing < 0.01 ? "At this share the ranking above holds; there is no need to split the window to check it." : "Narrow the time range for complete rankings.";
+  return `**Incomplete**: the server keeps ${GROUP_CAP.toLocaleString()} groups and dropped the rest (${cov.covered.toLocaleString()}${of} counted${share}, in ${cov.groups.toLocaleString()} groups). Counts and ranks in the table above cover only the kept groups; the WhaTap UI statistics screen shows the same cut. ` + advice;
+}
+async function pool(tasks, limit) {
+  const out = new Array(tasks.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < tasks.length) {
+      const i = next++;
+      try {
+        out[i] = { status: "fulfilled", value: await tasks[i]() };
+      } catch (reason) {
+        out[i] = { status: "rejected", reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker));
+  return out;
+}
+function registerErrorTools(server, client) {
+  server.tool(
+    "whatap_error_summary",
+    `APM error and outbound HTTP call statistics with readable text, as the WhaTap UI's statistics screens show them: error class, message and service; external host, URL, calls, errors and time. Adds the stack trace of errors the agent recorded one for. Use this instead of whatap_query_data when you need to know WHICH errors occurred, because raw stat categories return only hashes.
+
+Stacks: only Java agents record them, and only for real exceptions. Agent-generated errors such as STATUS_ERROR(4xx/5xx) and HTTPC_ERROR carry no stack.
+
+PREREQUISITES: projectCode from whatap_list_projects (an APM project, or a Kubernetes project whose pods run an APM agent).
+
+Example: whatap_error_summary(projectCode=12345, timeRange="1h")`,
+    {
+      projectCode: z.number().describe(PARAM_PROJECT_CODE),
+      timeRange: z.string().default("1h").describe('Time range (default: "1h"). Examples: "30m", "6h", "1d". Must be under 32 days. From 1 day on, hourly statistics are read.'),
+      stime: z.string().optional().describe(PARAM_STIME),
+      etime: z.string().optional().describe(PARAM_ETIME),
+      limit: z.number().default(20).describe("Rows per table (default 20, max 100)."),
+      stackLines: z.number().default(15).describe("Stack lines shown per error (default 15, 0 = no stacks). Stacks are shown for up to 5 errors.")
+    },
+    async ({ projectCode, timeRange, stime: stimeArg, etime: etimeArg, limit, stackLines }) => {
+      const tool = "whatap_error_summary";
+      try {
+        const { stime, etime, label } = resolveTimeWindow({ timeRange, stime: stimeArg, etime: etimeArg });
+        const top = Math.max(1, Math.min(100, Math.floor(limit)));
+        const withStack = stackLines > 0;
+        const err = errorStatQuery(stime, etime, withStack ? Math.max(top, STACK_SCAN) : top);
+        const httpc = httpcStatQuery(stime, etime, top);
+        const last = lastSeenColumn(isHourlyWindow(stime, etime));
+        const queries = {
+          errClass: errorClassTotalsMql(stime, etime),
+          errStat: withStack ? `${err.mql}
+${ERRORSNAP_LINE}` : err.mql,
+          errCov: coverageOf(err.mql, "count"),
+          httpcStat: httpc.mql,
+          httpcCov: coverageOf(httpc.mql, "httpc_count")
+        };
+        const names = Object.keys(queries);
+        const settled = await pool(
+          names.map(
+            (k) => () => client.executeMxqlText(projectCode, { stime, etime, mql: queries[k], limit: 1e5 }, { timeoutMs: STAT_TIMEOUT_MS })
+          ),
+          CONCURRENCY
+        );
+        const res = {};
+        for (let i = 0; i < names.length; i++) {
+          const r = settled[i];
+          if (r.status === "rejected") throw r.reason;
+          const serverError = extractServerError(r.value);
+          if (serverError !== null) {
+            return buildServerErrorResponse({
+              toolName: tool,
+              serverMessage: serverError,
+              projectCode,
+              timeRange: label,
+              echo: {
+                endpoint: "mxql/text",
+                sentMql: queries[names[i]],
+                serverExpanded: false,
+                stime,
+                etime,
+                limit: 1e5,
+                pageKey: MXQL_PAGE_KEY,
+                rawRowCount: r.value.length,
+                dataRowCount: 0
+              }
+            });
+          }
+          res[names[i]] = r.value;
+        }
+        const classRows = res.errClass;
+        const errTotal = classRows.reduce((a, r) => a + n(r, "count"), 0);
+        const ranked = res.errStat;
+        const detail = ranked.slice(0, top);
+        const httpcRows = res.httpcStat;
+        const lines = [
+          `## Error Summary \u2014 Project ${projectCode}`,
+          "",
+          `**Window**: ${iso2(stime)} \u2192 ${iso2(etime)}${kstRange(stime, etime)}${label.includes("\u2192") ? "" : ` (${label})`} | **Errors**: ${Math.round(errTotal).toLocaleString()} | **Error classes**: ${classRows.length}`,
+          `**Source**: \`${err.path}\` and \`${httpc.path}\`, the queries behind the WhaTap UI statistics screens.`,
+          last.note,
+          ""
+        ];
+        if (classRows.length === 0 && httpcRows.length === 0) {
+          lines.push(
+            `**No error or outbound HTTP rows.** The server reported no error, so this does not show the application is healthy. Consistent with it, none confirmed here: no APM agent in this project, no traffic in the window, or agents not reporting. Check \`whatap_list_agents(projectCode=${projectCode})\`.`
+          );
+          return { content: [{ type: "text", text: appendNextSteps(lines.join("\n"), tool) }] };
+        }
+        if (classRows.length > 0) {
+          lines.push("### Errors by class (exact totals)", "", `| Class | Count | ${last.header} |`, "| --- | ---: | --- |");
+          for (const r of classRows.slice(0, top)) {
+            lines.push(`| ${cell(s(r, "class") || `hash ${n(r, "classHash")}`)} | ${Math.round(n(r, "count")).toLocaleString()} | ${iso2(n(r, "tt"))} |`);
+          }
+          if (classRows.length > top) lines.push("", `${classRows.length - top} more classes not shown.`);
+          lines.push("");
+          lines.push(
+            "### Top errors (class + service + message)",
+            "",
+            `| # | Class | Message | Service | Count | ${last.header} |`,
+            "| ---: | --- | --- | --- | ---: | --- |"
+          );
+          detail.forEach((r, i) => {
+            lines.push(
+              `| ${i + 1} | ${cell(s(r, "class"), 80)} | ${cell(s(r, "msg"), 100)} | ${cell(s(r, "service") || "-", 80)} | ${Math.round(n(r, "count")).toLocaleString()} | ${iso2(n(r, "tt"))} |`
+            );
+          });
+          const note = coverageNote(readCoverage(res.errCov, "count"), errTotal);
+          if (note) lines.push("", note);
+          lines.push(
+            "",
+            "A blank service means the error happened outside a traced transaction or its text was not found."
+          );
+          lines.push("");
+          if (withStack) {
+            const stacked = ranked.filter((r) => s(r, "stack").trim() !== "").slice(0, 5);
+            lines.push(
+              "### Stacks",
+              "",
+              `Most frequent errors that have a recorded stack, from the top ${ranked.length} above (rank shown). Each stack is from the last occurrence.`,
+              ""
+            );
+            if (stacked.length === 0) {
+              lines.push(
+                `None of the top ${ranked.length} errors has a recorded stack. Only Java agents record stacks, and agent-generated errors (STATUS_ERROR, HTTPC_ERROR) have none.`,
+                ""
+              );
+            }
+            for (const r of stacked) {
+              const idx = ranked.indexOf(r) + 1;
+              const st = s(r, "stack").split("\n").filter((x) => x.trim() !== "");
+              lines.push(
+                `**#${idx} ${cell(s(r, "class"), 80)}**: ${cell(s(r, "msg"), 160)} (${Math.round(n(r, "count")).toLocaleString()} times, service ${cell(s(r, "service") || "-", 80)}, ${st.length} frames)`,
+                "",
+                "```"
+              );
+              lines.push(...st.slice(0, stackLines));
+              if (st.length > stackLines) lines.push(`... ${st.length - stackLines} more frames`);
+              lines.push("```", "");
+            }
+          }
+        }
+        lines.push("### Outbound HTTP calls (most errors first, then most calls)", "");
+        if (httpcRows.length === 0) {
+          lines.push("No outbound HTTP call rows in this window.");
+        } else {
+          lines.push(
+            `| Host | Port | URL | Calls | Errors | Avg | Max | Last caller service | ${last.header} |`,
+            "| --- | ---: | --- | ---: | ---: | ---: | ---: | --- | --- |"
+          );
+          for (const r of httpcRows) {
+            lines.push(
+              `| ${cell(s(r, "host") || `hash ${n(r, "hostHash")}`, 60)} | ${n(r, "port") || "-"} | ${cell(s(r, "url") || `hash ${n(r, "urlHash")}`, 100)} | ${Math.round(n(r, "total")).toLocaleString()} | ${Math.round(n(r, "error")).toLocaleString()} | ${Math.round(n(r, "avg"))}ms | ${Math.round(n(r, "max"))}ms | ${cell(s(r, "service") || "-", 60)} | ${iso2(n(r, "tt"))} |`
+            );
+          }
+          const note = coverageNote(readCoverage(res.httpcCov, "httpc_count"), null);
+          if (note) lines.push("", note);
+        }
+        return { content: [{ type: "text", text: appendNextSteps(lines.join("\n"), tool) }] };
+      } catch (err) {
+        return classifyAndBuildError(err, { toolName: tool, projectCode, timeRange: requestedWindow(timeRange, stimeArg, etimeArg) });
+      }
+    }
+  );
+}
+
+// src/tools/transactions.ts
+var ORDER_LABEL = {
+  time: "total time",
+  count: "calls",
+  error: "errors",
+  max: "max time"
+};
+var ms = (v) => `${Math.round(v).toLocaleString("en-US")}ms`;
+var avgMs = (v) => `${Math.floor(v).toLocaleString("en-US")}ms`;
+var count = (v) => Math.round(v).toLocaleString("en-US");
+function transactionTable(rows) {
+  const out = [
+    "| # | Transaction | Calls | Errors | Avg | Max | Total time | SQL time/call | HTTP call time/call |",
+    "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+  ];
+  rows.forEach(
+    (r, i) => out.push(
+      `| ${i + 1} | ${cell(s(r, "service") || `hash ${n(r, "hash")}`, 100)} | ${count(n(r, "count"))} | ${count(n(r, "error"))} | ${avgMs(n(r, "timeAvg"))} | ${ms(n(r, "timeMax"))} | ${ms(n(r, "timeSum"))} | ${avgMs(n(r, "txSqlTimeAvg"))} | ${avgMs(n(r, "txHttpcTimeAvg"))} |`
+    )
+  );
+  return out;
+}
+function sqlTable(rows) {
+  const out = [
+    "| # | SQL | DB | Calls | Errors | Avg | Max | Total time | Tables | A caller |",
+    "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"
+  ];
+  rows.forEach(
+    (r, i) => out.push(
+      `| ${i + 1} | ${cell(s(r, "sql") || `hash ${n(r, "hash")}`, 160)} | ${cell(s(r, "db") || "-", 40)} | ${count(n(r, "countTotal"))} | ${count(n(r, "countError"))} | ${avgMs(n(r, "timeAvg"))} | ${ms(n(r, "timeMax"))} | ${ms(n(r, "timeSum"))} | ${cell(s(r, "crudMetrics") || "-", 60)} | ${cell(s(r, "service") || "-", 60)} |`
+    )
+  );
+  return out;
+}
+function registerTransactionTools(server, client) {
+  server.tool(
+    "whatap_transaction_summary",
+    `APM transaction and SQL statistics with readable names, as the WhaTap UI's statistics screens show them: which transactions (URL or batch job) and which SQL statements took the most time, ran most often, failed or peaked, over a window. Grouped on the server over the whole window. Use this instead of whatap_query_data on stat_tx / stat_sql, whose rows are per 5 minutes per agent and carry only hashes.
+
+PREREQUISITES: projectCode of an APM project (whatap_list_projects).
+
+Example: whatap_transaction_summary(projectCode=12345, stime="2026-12-10T14:00:00+09:00", etime="2026-12-10T15:00:00+09:00", orderBy="time")`,
+    {
+      projectCode: z.number().describe(PARAM_PROJECT_CODE),
+      timeRange: z.string().default("1h").describe('Window length (default "1h"). Must be under 32 days. From 1 day on, hourly statistics are read.'),
+      stime: z.string().optional().describe(PARAM_STIME),
+      etime: z.string().optional().describe(PARAM_ETIME),
+      orderBy: z.enum(["time", "count", "error", "max"]).default("time").describe("Rank by total time (default), calls, errors or max time."),
+      limit: z.number().default(20).describe("Rows per table (default 20, max 100).")
+    },
+    async ({ projectCode, timeRange, stime: stimeArg, etime: etimeArg, orderBy, limit }) => {
+      const tool = "whatap_transaction_summary";
+      try {
+        const { stime, etime, label } = resolveTimeWindow({ timeRange, stime: stimeArg, etime: etimeArg });
+        const top = Math.max(1, Math.min(100, Math.floor(limit)));
+        const order = orderBy;
+        const tx = transactionStatQuery(stime, etime, top, order);
+        const sql = sqlStatQuery(stime, etime, top, order);
+        const queries = {
+          tx: tx.mql,
+          txCov: coverageOf(tx.mql, "tx_count"),
+          sql: sql.mql,
+          sqlCov: coverageOf(sql.mql, "sql_count"),
+          txTotal: statTotalMql(stime, etime, "tx"),
+          sqlTotal: statTotalMql(stime, etime, "sql")
+        };
+        const names = Object.keys(queries);
+        const settled = await pool(
+          names.map(
+            (k) => () => client.executeMxqlText(projectCode, { stime, etime, mql: queries[k], limit: 1e5 }, { timeoutMs: STAT_TIMEOUT_MS })
+          ),
+          3
+        );
+        const res = {};
+        for (let i = 0; i < names.length; i++) {
+          const r = settled[i];
+          if (r.status === "rejected") throw r.reason;
+          const serverError = extractServerError(r.value);
+          if (serverError !== null) {
+            return buildServerErrorResponse({
+              toolName: tool,
+              serverMessage: serverError,
+              projectCode,
+              timeRange: label,
+              echo: {
+                endpoint: "mxql/text",
+                sentMql: queries[names[i]],
+                serverExpanded: false,
+                stime,
+                etime,
+                limit: 1e5,
+                pageKey: MXQL_PAGE_KEY,
+                rawRowCount: r.value.length,
+                dataRowCount: 0
+              }
+            });
+          }
+          res[names[i]] = r.value;
+        }
+        const data = (rows) => rows.filter((r) => !r["_head_"] && !("one" in r));
+        const txRows = data(res.tx);
+        const sqlRows = data(res.sql);
+        const txCov = readCoverage(res.txCov, "tx_count");
+        const sqlCov = readCoverage(res.sqlCov, "sql_count");
+        const total = (rows, field) => {
+          const r = rows.find((x) => "one" in x);
+          return r ? n(r, field) : null;
+        };
+        const txTotal = total(res.txTotal, "tx_count");
+        const sqlTotal = total(res.sqlTotal, "sql_count");
+        const lines = [
+          `## Transaction Summary \u2014 Project ${projectCode}`,
+          "",
+          `**Window**: ${iso2(stime)} \u2192 ${iso2(etime)}${kstRange(stime, etime)} | **Ranked by**: ${ORDER_LABEL[order]}` + (txTotal !== null ? ` | **Transactions**: ${count(txTotal)} calls` : ""),
+          `**Source**: \`${tx.path}\` and \`${sql.path}\`, the queries behind the WhaTap UI statistics screens. Times are per call unless labelled total.`,
+          ""
+        ];
+        if (txRows.length === 0 && sqlRows.length === 0) {
+          lines.push(
+            `**No transaction or SQL statistics rows.** The server reported no error, so this does not show the application was idle: no APM agent in this project, no traffic in the window, or agents not reporting are all consistent with it. Check \`whatap_list_agents(projectCode=${projectCode})\`.`
+          );
+          return { content: [{ type: "text", text: appendNextSteps(lines.join("\n"), tool) }] };
+        }
+        lines.push(txRows.length ? `### Transactions (top ${txRows.length} by ${ORDER_LABEL[order]})` : "### Transactions", "");
+        lines.push(...txRows.length ? transactionTable(txRows) : ["No transaction rows in this window."]);
+        const txNote = txRows.length ? coverageNote(txCov, txTotal) : null;
+        if (txNote) lines.push("", txNote);
+        lines.push("", sqlRows.length ? `### SQL (top ${sqlRows.length} by ${ORDER_LABEL[order]})` : "### SQL", "");
+        lines.push(...sqlRows.length ? sqlTable(sqlRows) : ["No SQL rows in this window."]);
+        const sqlNote = sqlRows.length ? coverageNote(sqlCov, sqlTotal) : null;
+        if (sqlNote) lines.push("", sqlNote);
+        lines.push(
+          "",
+          "SQL text is cut at 160 characters; literals appear as ? or #. A caller is one transaction that ran the SQL, not the only one: when several do, the server keeps an arbitrary one, so it can differ between runs and from the console."
+        );
+        return { content: [{ type: "text", text: appendNextSteps(lines.join("\n"), tool) }] };
+      } catch (err) {
+        return classifyAndBuildError(err, {
+          toolName: tool,
+          projectCode,
+          timeRange: requestedWindow(timeRange, stimeArg, etimeArg)
+        });
+      }
+    }
+  );
+}
+
 // src/tools/index.ts
 function registerAllTools(server, client) {
   registerProjectTools(server, client);
@@ -49738,6 +50696,8 @@ function registerAllTools(server, client) {
   registerMeshTools(server, client);
   registerInstallTools(server, client);
   registerPromqlTools(server, client);
+  registerErrorTools(server, client);
+  registerTransactionTools(server, client);
 }
 
 // src/index.ts

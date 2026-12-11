@@ -156,19 +156,22 @@ You should see your projects with their codes, names, and platforms. If you see 
 You → AI Assistant → whatap-mcp → WhaTap API → monitoring data
 ```
 
-The server provides 8 tools to your AI assistant:
+The server provides 12 tools to your AI assistant:
 
 | Tool | What it does |
 |------|-------------|
 | `whatap_list_projects` | List all your monitoring projects |
 | `whatap_project_info` | Get project details |
-| `whatap_list_agents` | List servers/instances in a project |
-| `whatap_data_availability` | Browse 640 available queries with semantic badges |
-| `whatap_describe_mxql` | Understand a query before running it |
-| `whatap_query_mxql` | Run a query — returns data with context, units, and thresholds |
+| `whatap_list_agents` | List servers/instances in a project, with the OID of agents that reported recently |
+| `whatap_data_availability` | Browse the available queries with semantic badges |
+| `whatap_describe_query` | A query's fields, filterable columns, rollup windows and raw MXQL |
+| `whatap_query_data` | Run an MXQL or PromQL query over a relative or absolute (`stime`/`etime`) window, with `downsample` for long windows |
+| `whatap_create_promql` | Save a validated PromQL query for reuse |
 | `whatap_apm_anomaly` | Detect APM performance anomalies |
 | `whatap_service_topology` | Map service connections and bottlenecks |
+| `whatap_install_agent` | Agent installation guide for a project |
 | `whatap_error_summary` | Errors and outbound HTTP calls with readable class, message, URL and Java stacks |
+| `whatap_transaction_summary` | Transactions and SQL ranked by total time, calls, errors or max time, with names |
 
 Your AI assistant picks the right tools automatically. You just ask questions in plain language.
 

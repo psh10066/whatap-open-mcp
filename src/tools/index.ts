@@ -6,6 +6,7 @@ import { registerMeshTools } from "./mesh.js";
 import { registerInstallTools } from "./install.js";
 import { registerPromqlTools } from "./promql.js";
 import { registerErrorTools } from "./errors.js";
+import { registerTransactionTools } from "./transactions.js";
 
 export function registerAllTools(
   server: McpServer,
@@ -17,4 +18,5 @@ export function registerAllTools(
   registerInstallTools(server, client);
   registerPromqlTools(server, client);
   registerErrorTools(server, client);
+  registerTransactionTools(server, client);
 }
